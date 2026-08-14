@@ -126,7 +126,9 @@ path all apply unmodified.
 | `remote.py`   | `Remote` protocol; `S3Remote` (boto3), `LocalRemote` (tests) |
 | `cache.py`    | `ShardCache`: content-addressed store, pins, LRU eviction |
 | `repo.py`     | `Repository`: commit/list/resolve datasets, lock file; `Dataset` handle |
-| `pipeline.py` | pipeline DAG, planner, feasibility check, prefetching executor |
+| `nodes.py`    | node DAG classes: sources, shuffle, mix, `TransformNode` substrate |
+| `pipeline.py` | `Pipeline` combinator API, planner, feasibility check, prefetching executor |
+| `fingerprint.py` | derived-stream identity (fingerprint machinery) |
 | `torch.py`    | optional `IterableDataset` adapter with worker sharding |
 | `cli.py`      | `dload` CLI (click) |
 

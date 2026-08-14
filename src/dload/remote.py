@@ -127,22 +127,25 @@ class S3Remote:
         except ClientError as e:
             raise self._translate(e) from e
 
-    def exists(self, key: str) -> bool:
+    def _head(self, key: str) -> dict | None:
+        """head_object, or None when the key is missing. Raises the usual
+        translated RemoteError on any other failure."""
         try:
-            self._s3.head_object(Bucket=self.bucket, Key=self._full_key(key))
-            return True
+            return self._s3.head_object(Bucket=self.bucket, Key=self._full_key(key))
         except ClientError as e:
             translated = self._translate(e)
             if isinstance(translated, NotFoundError):
-                return False
+                return None
             raise translated from e
 
+    def exists(self, key: str) -> bool:
+        return self._head(key) is not None
+
     def size(self, key: str) -> int:
-        try:
-            resp = self._s3.head_object(Bucket=self.bucket, Key=self._full_key(key))
-            return resp["ContentLength"]
-        except ClientError as e:
-            raise self._translate(e) from e
+        resp = self._head(key)
+        if resp is None:
+            raise NotFoundError(f"key not found: {key}")
+        return resp["ContentLength"]
 
     def list(self, prefix: str = "") -> Iterator[str]:
         full_prefix = self._full_key(prefix)

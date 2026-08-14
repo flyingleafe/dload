@@ -30,7 +30,9 @@ fails if any of them do.
 | `src/dload/remote.py` | `Remote` protocol; `S3Remote` (boto3), `LocalRemote` (tests, has `op_counts`) |
 | `src/dload/cache.py` | content-addressed cache: mtime-LRU, in-process pins, budget |
 | `src/dload/repo.py` | `Repository` (commit/resolve/pin/gc), `Dataset` handle |
-| `src/dload/pipeline.py` | node DAG, planner + feasibility check, prefetching executor |
+| `src/dload/nodes.py` | node DAG classes (sources, shuffle, mix, `TransformNode` substrate) |
+| `src/dload/pipeline.py` | `Pipeline` combinator API, planner + feasibility check, prefetching executor |
+| `src/dload/fingerprint.py` | derive fingerprint machinery (pipeline stream identity) |
 | `src/dload/torch.py` | `PipelineDataset` adapter (imports torch; rest of lib is torch-free) |
 | `src/dload/cli.py` | click CLI |
 | `tests/helpers.py` | `build_repo`, seeded sample generators, `SlowLocalRemote` |

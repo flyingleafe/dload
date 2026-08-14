@@ -40,15 +40,17 @@ from typing import Any
 
 from .errors import ConfigError
 
-_DECIMAL_UNITS = {
+_SIZE_UNITS = {
     "": 1,
     "B": 1,
+    "K": 1000,
     "KB": 1000,
+    "M": 1000**2,
     "MB": 1000**2,
+    "G": 1000**3,
     "GB": 1000**3,
+    "T": 1000**4,
     "TB": 1000**4,
-}
-_BINARY_UNITS = {
     "KIB": 1024,
     "MIB": 1024**2,
     "GIB": 1024**3,
@@ -69,20 +71,8 @@ def parse_size(text: str) -> int | None:
     if not m:
         raise ConfigError(f"invalid size: {text!r}")
     number, unit = m.groups()
-    unit = unit.upper()
-    if unit in _BINARY_UNITS:
-        factor = _BINARY_UNITS[unit]
-    elif unit in _DECIMAL_UNITS:
-        factor = _DECIMAL_UNITS[unit]
-    elif unit == "K":
-        factor = _DECIMAL_UNITS["KB"]
-    elif unit == "M":
-        factor = _DECIMAL_UNITS["MB"]
-    elif unit == "G":
-        factor = _DECIMAL_UNITS["GB"]
-    elif unit == "T":
-        factor = _DECIMAL_UNITS["TB"]
-    else:
+    factor = _SIZE_UNITS.get(unit.upper())
+    if factor is None:
         raise ConfigError(f"invalid size unit: {text!r}")
     return int(float(number) * factor)
 
@@ -99,7 +89,7 @@ def format_size(n: int | None) -> str:
                 return f"{int(value)} {unit}"
             return f"{value:.1f} {unit}"
         value /= 1024
-    return f"{value:.1f} {units[-1]}"
+    raise AssertionError("unreachable")
 
 
 def _home(env: Mapping[str, str]) -> Path:

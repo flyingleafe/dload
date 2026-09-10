@@ -28,7 +28,7 @@ fails if any of them do.
 | `src/dload/pack.py` | shard file format (payload + msgpack footer index) |
 | `src/dload/manifest.py` | `Manifest`/`ShardInfo`; canonical-JSON sha256 = version id |
 | `src/dload/remote.py` | `Remote` protocol; `S3Remote` (boto3), `LocalRemote` (tests, has `op_counts`) |
-| `src/dload/cache.py` | content-addressed cache: mtime-LRU, in-process pins, budget |
+| `src/dload/cache.py` | content-addressed cache: mtime-LRU, budget, pins + cross-process `flock` single-flight |
 | `src/dload/repo.py` | `Repository` (commit/resolve/pin/gc), `Dataset` handle |
 | `src/dload/nodes.py` | node DAG classes (sources, shuffle, mix, `TransformNode` substrate) |
 | `src/dload/pipeline.py` | `Pipeline` combinator API, planner + feasibility check, prefetching executor |
@@ -53,8 +53,18 @@ fails if any of them do.
   (`_fetch_and_install`) — a shard visible on disk but unpinned is fair game
   for concurrent eviction (this was a real race, fixed; test
   `test_sliding_window_streams_fully_within_budget` guards it). Budget
-  accounting reserves in-flight sizes. Pins are per-process only; the
-  supported regime is one training job per cache dir.
+  accounting reserves in-flight sizes. **Many processes share one cache
+  directory** (N DataLoader workers), and since pins and in-flight events are
+  per-process, both are backed by a per-digest `flock` on
+  `<cache>/locks/<aa>/<digest>.lock`: exclusive = the one elected downloader,
+  shared = a live pin that eviction must skip (`_held_elsewhere`). Tests
+  `test_concurrent_processes_fetch_a_shard_once` and
+  `test_eviction_spares_a_shard_pinned_by_another_process` guard it; both
+  fail without the locks (4 downloads instead of 1; a pinned shard deleted).
+  Never reintroduce "concurrent processes just both download, rename makes it
+  safe" — safe, but it cost a 32-worker run 11 GB of egress and 12 minutes at
+  0% GPU. The budget stays approximate under concurrency (per-process
+  reservations).
 - **Worker sharding contract**: `Pipeline._iterate(worker, num_workers, epoch)`
   — all workers must compute the *same* shard order for an epoch, then take
   `shards[worker::num_workers]` (windowed) or stripes of one global sample

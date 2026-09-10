@@ -1,7 +1,9 @@
 import hashlib
+import multiprocessing
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -247,6 +249,93 @@ def test_concurrent_ensure_different_digests_respects_budget(tmp_path):
     assert c.used_bytes() <= 100
     for r in succeeded:
         r.release()
+
+
+# -- concurrency across processes ------------------------------------------------
+# One cache directory, several processes (the DataLoader-worker case): pins and
+# in-flight bookkeeping are per-process, so these two properties can only come
+# from the file locks in the cache directory.
+
+
+def _ensure_in_child(root: str, digest: str, size: int, attempts: str) -> None:
+    """Fetch one shard, recording the attempt so the parent can count
+    downloads. The sleep makes every sibling miss the cache before the
+    winner installs."""
+    c = ShardCache(Path(root), None)
+
+    def fetch(path: Path) -> None:
+        (Path(attempts) / uuid.uuid4().hex).write_bytes(b"")
+        time.sleep(0.5)
+        path.write_bytes(b"x" * size)
+
+    with c.ensure(digest, size, fetch) as path:
+        assert path.read_bytes() == b"x" * size
+
+
+def _hold_pin_in_child(root: str, digest: str, holding: str, stop: str) -> None:
+    c = ShardCache(Path(root), None)
+    pinned = c.pin_existing(digest)
+    assert pinned is not None
+    Path(holding).write_bytes(b"")
+    while not Path(stop).exists():
+        time.sleep(0.01)
+    pinned.release()
+
+
+def _await_file(path: Path, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.01)
+
+
+def test_concurrent_processes_fetch_a_shard_once(tmp_path):
+    content = b"x" * 4096
+    digest = hashlib.sha256(content).hexdigest()
+    attempts = tmp_path / "attempts"
+    attempts.mkdir()
+    ctx = multiprocessing.get_context("spawn")
+
+    procs = [
+        ctx.Process(
+            target=_ensure_in_child,
+            args=(str(tmp_path / "cache"), digest, len(content), str(attempts)),
+        )
+        for _ in range(4)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+    assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+
+    assert len(list(attempts.iterdir())) == 1
+    c = ShardCache(tmp_path / "cache", None)
+    assert c.contains(digest)
+    assert list(c.tmp_dir.iterdir()) == []
+
+
+def test_eviction_spares_a_shard_pinned_by_another_process(tmp_path):
+    c = cache(tmp_path)
+    digest, size, fetch = shard(b"read by a sibling worker")
+    c.ensure(digest, size, fetch).release()
+
+    holding = tmp_path / "holding"
+    stop = tmp_path / "stop"
+    ctx = multiprocessing.get_context("spawn")
+    child = ctx.Process(
+        target=_hold_pin_in_child, args=(str(tmp_path), digest, str(holding), str(stop))
+    )
+    child.start()
+    try:
+        _await_file(holding)
+        assert c.evict(digest) is False
+        assert c.contains(digest)
+    finally:
+        stop.write_bytes(b"")
+        child.join(60)
+    assert child.exitcode == 0
+    assert c.evict(digest) is True
 
 
 # -- clear / evict --------------------------------------------------------------

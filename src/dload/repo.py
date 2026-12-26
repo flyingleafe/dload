@@ -99,6 +99,33 @@ class Repository:
         say = progress or (lambda _msg: None)
         if "/" in name or not name:
             raise ConfigError(f"invalid dataset name {name!r}")
+        shard_infos = self._pack_shards(samples, target_shard_size, say)
+
+        manifest = Manifest(
+            name=name,
+            created=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            shards=tuple(shard_infos),
+            meta=meta or {},
+            recipe=recipe,
+        )
+        version = manifest.version
+        self.remote.put_bytes(_manifest_key(name, version), manifest.to_json().encode())
+        self.remote.put_bytes(_ref_key(name), version.encode())
+        say(
+            f"committed {name}@{version[:12]}: {manifest.num_samples} samples, "
+            f"{len(shard_infos)} shards, {format_size(manifest.total_bytes)}"
+        )
+        return manifest
+
+    def _pack_shards(
+        self,
+        samples: Iterable[Sample],
+        target_shard_size: int,
+        say: Progress,
+    ) -> list[ShardInfo]:
+        """Pack `samples` into shards of ~`target_shard_size` bytes, uploading
+        anything the remote is missing and adopting fresh shards into the
+        local cache (best effort)."""
         shard_infos: list[ShardInfo] = []
         writer: PackWriter | None = None
         writer_path: Path | None = None
@@ -138,22 +165,7 @@ class Repository:
             if writer is not None:
                 writer.abort()
             raise
-
-        manifest = Manifest(
-            name=name,
-            created=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            shards=tuple(shard_infos),
-            meta=meta or {},
-            recipe=recipe,
-        )
-        version = manifest.version
-        self.remote.put_bytes(_manifest_key(name, version), manifest.to_json().encode())
-        self.remote.put_bytes(_ref_key(name), version.encode())
-        say(
-            f"committed {name}@{version[:12]}: {manifest.num_samples} samples, "
-            f"{len(shard_infos)} shards, {format_size(manifest.total_bytes)}"
-        )
-        return manifest
+        return shard_infos
 
     def _tmp_dir(self) -> Path:
         d = self.cache.root / "tmp"
@@ -444,7 +456,8 @@ class Dataset:
         `prefetch` is the sliding-window depth in shards (current shard
         included) held pinned in the local cache while streaming.
         """
-        from .pipeline import Pipeline, SourceNode
+        from .nodes import SourceNode
+        from .pipeline import Pipeline
 
         return Pipeline(SourceNode(self, prefetch=prefetch))
 

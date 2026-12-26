@@ -22,6 +22,11 @@ def _open_repo() -> Repository:
         raise click.ClickException(str(exc)) from exc
 
 
+def _open_cache() -> tuple[ShardCache, Config]:
+    cfg = Config.load()
+    return ShardCache(cfg.cache_dir, cfg.cache_budget), cfg
+
+
 def _version_option(f):
     return click.option(
         "--version",
@@ -128,9 +133,8 @@ def init(endpoint_url, bucket, prefix, cache_dir, cache_budget, target):
 @cli.command()
 def status():
     """Show resolved configuration, cache usage and remote reachability."""
-    cfg = Config.load()
+    cache, cfg = _open_cache()
     _echo_config(cfg)
-    cache = ShardCache(cfg.cache_dir, cfg.cache_budget)
     click.echo(
         f"cache: {format_size(cache.used_bytes())} / {format_size(cfg.cache_budget)} used, "
         f"{len(cache.entries())} shards"
@@ -306,8 +310,7 @@ def cache():
 @cache.command("status")
 def cache_status():
     """Show cache usage."""
-    cfg = Config.load()
-    c = ShardCache(cfg.cache_dir, cfg.cache_budget)
+    c, cfg = _open_cache()
     entries = c.entries()
     click.echo(f"cache_dir: {cfg.cache_dir}")
     click.echo(f"used: {format_size(c.used_bytes())} / {format_size(cfg.cache_budget)}")
@@ -318,8 +321,7 @@ def cache_status():
 @click.option("--yes", is_flag=True, help="Skip confirmation.")
 def cache_clear(yes):
     """Remove all unpinned shards from the local cache."""
-    cfg = Config.load()
-    c = ShardCache(cfg.cache_dir, cfg.cache_budget)
+    c, cfg = _open_cache()
     if not yes:
         click.confirm(f"Clear cache at {cfg.cache_dir}?", abort=True)
     freed = c.clear()

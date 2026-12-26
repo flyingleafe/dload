@@ -32,6 +32,8 @@ shards/<aa>/<digest>                        # content-addressed, shared
 
 ```
 <cache_dir>/shards/<aa>/<digest>            # mirrors bucket, LRU-evicted
+<cache_dir>/locks/<aa>/<digest>.lock        # advisory flock: single-flight + pins
+<cache_dir>/tmp/<uuid>.tmp                  # in-flight download, atomic-renamed
 ```
 
 Config resolution (first hit wins): env vars (`DLOAD_*`) → `dload.toml` in
@@ -126,11 +128,21 @@ path all apply unmodified.
 | `remote.py`   | `Remote` protocol; `S3Remote` (boto3), `LocalRemote` (tests) |
 | `cache.py`    | `ShardCache`: content-addressed store, pins, LRU eviction |
 | `repo.py`     | `Repository`: commit/list/resolve datasets, lock file; `Dataset` handle |
-| `pipeline.py` | pipeline DAG, planner, feasibility check, prefetching executor |
+| `nodes.py`    | node DAG classes: sources, shuffle, mix, `TransformNode` substrate |
+| `pipeline.py` | `Pipeline` combinator API, planner, feasibility check, prefetching executor |
+| `fingerprint.py` | derived-stream identity (fingerprint machinery) |
 | `torch.py`    | optional `IterableDataset` adapter with worker sharding |
 | `cli.py`      | `dload` CLI (click) |
 
-Concurrency note: pins are per-process; two processes may download the same
-shard concurrently (atomic rename makes that safe), but eviction is only
-aware of pins in its own process. One training job per cache dir, or a
-budget with headroom, is the supported regime.
+Concurrency note: one cache directory is safely shared by many processes
+(the N-DataLoader-worker case). Pin refcounts and in-flight bookkeeping are
+per-process, so both are backed by a per-digest advisory `flock` on
+`<cache_dir>/locks/<aa>/<digest>.lock`: an exclusive lock elects one
+downloader per shard (without it, N workers missing the same shard start N
+downloads — N× egress and no shard installed until the slowest finishes),
+and a pin holds a shared lock so another process's LRU eviction cannot
+unlink a shard mid-read. The budget itself is still approximate under
+concurrency: each process reserves against a directory scan, so K
+simultaneous distinct downloads can overshoot by their sizes. Where `flock`
+is unavailable the cache degrades to per-process behaviour (duplicate
+downloads, benign atomic-rename race).

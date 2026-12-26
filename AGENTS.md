@@ -57,7 +57,7 @@ fails if any of them do.
   directory** (N DataLoader workers), and since pins and in-flight events are
   per-process, both are backed by a per-digest `flock` on
   `<cache>/locks/<aa>/<digest>.lock`: exclusive = the one elected downloader,
-  shared = a live pin that eviction must skip (`_held_elsewhere`). Tests
+  shared = a live pin. Eviction holds the exclusive lock through unlink. Tests
   `test_concurrent_processes_fetch_a_shard_once` and
   `test_eviction_spares_a_shard_pinned_by_another_process` guard it; both
   fail without the locks (4 downloads instead of 1; a pinned shard deleted).

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import threading
 import time
 import uuid
@@ -87,8 +88,7 @@ class _DigestLock:
         return self._acquire(fcntl.LOCK_EX if fcntl else 0, timeout)
 
     def downgrade_to_shared(self) -> None:
-        """Exclusive -> shared without ever dropping the lock: the shard is
-        installed, so other processes may read it, but none may evict it."""
+        """Conversion need not be atomic; recheck the path after downgrading."""
         if fcntl is None or self._fd is None:
             return
         fcntl.flock(self._fd, fcntl.LOCK_SH)
@@ -105,10 +105,11 @@ class _DigestLock:
             try:
                 fcntl.flock(self._fd, operation | fcntl.LOCK_NB)
                 return True
-            except OSError:
-                if time.monotonic() >= deadline:
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return False
-                time.sleep(delay)
+                time.sleep(min(delay, remaining))
                 delay = min(delay * 2, _POLL_MAX_S)
 
     # -- ownership -----------------------------------------------------------
@@ -162,6 +163,10 @@ class ShardCache:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        # Pre-0.3.1 pickles predate cross-process locking.
+        if "locks_dir" not in state:
+            self.locks_dir = self.root / "locks"
+            self.lock_timeout = LOCK_TIMEOUT_S
         self._lock = threading.Lock()
         self._pins = {}
         self._inflight = {}
@@ -177,27 +182,6 @@ class ShardCache:
 
     def _tmp_path(self) -> Path:
         return self.tmp_dir / f"{uuid.uuid4().hex}.tmp"
-
-    def _held_elsewhere(self, digest: str) -> bool:
-        """True if any process (including another thread here) holds this
-        digest's lock — reading it or downloading it. Probing costs one
-        open + one non-blocking flock."""
-        if fcntl is None:
-            return False
-        path = self._lock_path(digest)
-        if not path.exists():
-            return False
-        try:
-            fd = os.open(path, os.O_RDWR)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        finally:
-            os.close(fd)
-        return False
 
     # -- queries ---------------------------------------------------------
 
@@ -216,11 +200,16 @@ class ShardCache:
         for shard_dir in self.shards_dir.iterdir():
             if not shard_dir.is_dir():
                 continue
-            for f in shard_dir.iterdir():
-                if not f.is_file():
-                    continue
-                st = f.stat()
-                result.append((f.name, st.st_size, st.st_mtime))
+            try:
+                for f in shard_dir.iterdir():
+                    try:
+                        st = f.stat()
+                    except FileNotFoundError:
+                        continue  # Evicted since the directory listing.
+                    if stat.S_ISREG(st.st_mode):
+                        result.append((f.name, st.st_size, st.st_mtime))
+            except FileNotFoundError:
+                continue  # A concurrent evictor removed the empty directory.
         result.sort(key=lambda e: e[2])
         return result
 
@@ -271,40 +260,45 @@ class ShardCache:
         serialized on the digest. Deals with the other processes."""
         path = self._shard_path(digest)
         lock = _DigestLock(self._lock_path(digest))
+        deadline = time.monotonic() + self.lock_timeout
+        delay = _POLL_MIN_S
         try:
-            # A hit still takes the shared lock: without it a concurrent
-            # evictor in another process may unlink the shard mid-read.
-            if lock.acquire_shared(self.lock_timeout) and path.exists():
-                return self._pin(digest, path, lock.detach())
-            lock.close()
+            while True:
+                # Always retry as a reader: the winner may keep its pin for
+                # the entire epoch after publishing the shard.
+                owner = None
+                if lock.acquire_shared(deadline - time.monotonic()):
+                    if path.exists():
+                        return self._pin(digest, path, lock)
+                    lock.close()
+                    if lock.acquire_exclusive(0):
+                        if path.exists():
+                            # Installed between the miss and the election.
+                            lock.close()
+                            continue
+                        owner = lock
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            time.sleep(min(delay, remaining))
+                            delay = min(delay * 2, _POLL_MAX_S)
+                            continue
 
-            # A miss: the exclusive lock elects one downloader per digest
-            # across every process sharing this cache.
-            if not lock.acquire_exclusive(self.lock_timeout):
-                # A holder is wedged. Fall back to the old behaviour rather
-                # than blocking a training run indefinitely.
+                # A timed-out waiter falls back to an independent download.
                 with self._lock:
                     self._reserve_locked(digest, size)
-                return self._fetch_and_install(digest, size, fetch, None)
-
-            if path.exists():
-                # Installed by the holder we were queued behind.
-                lock.downgrade_to_shared()
-                return self._pin(digest, path, lock.detach())
-
-            with self._lock:
-                self._reserve_locked(digest, size)
-            return self._fetch_and_install(digest, size, fetch, lock)
+                pinned = self._fetch_and_install(digest, size, fetch, owner)
+                if pinned is not None:
+                    return pinned
+                lock.close()
         finally:
             lock.close()
 
-    def _pin(
-        self, digest: str, path: Path, lock: "_DigestLock | None"
-    ) -> "PinnedShard":
+    def _pin(self, digest: str, path: Path, lock: _DigestLock) -> "PinnedShard":
         with self._lock:
             os.utime(path, None)
             self._pins[digest] = self._pins.get(digest, 0) + 1
-        return PinnedShard(self, digest, path, lock)
+        return PinnedShard(self, digest, path, lock.detach())
 
     def _reserve_locked(self, digest: str, size: int) -> None:
         """Evict LRU unpinned shards (and account for other in-flight
@@ -346,7 +340,7 @@ class ShardCache:
         size: int,
         fetch: Callable[[Path], None],
         lock: "_DigestLock | None",
-    ) -> "PinnedShard":
+    ) -> "PinnedShard | None":
         tmp_path = self._tmp_path()
         unreserved = False
         try:
@@ -362,20 +356,20 @@ class ShardCache:
                 )
 
             path = self._shard_path(digest)
-            path.parent.mkdir(parents=True, exist_ok=True)
             # Install and pin under one lock: a shard visible on disk but
             # not yet pinned would be fair game for concurrent eviction.
             with self._lock:
                 self._reserved -= size
                 unreserved = True
+                path.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(tmp_path, path)
+                if lock is not None:
+                    lock.downgrade_to_shared()
+                    if not path.exists():
+                        return None  # Evicted during flock conversion; retry.
                 os.utime(path, None)
                 self._pins[digest] = self._pins.get(digest, 0) + 1
-            held = None
-            if lock is not None:
-                lock.downgrade_to_shared()
-                held = lock.detach()
-            return PinnedShard(self, digest, path, held)
+            return PinnedShard(self, digest, path, lock.detach() if lock else None)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             if not unreserved:
@@ -392,7 +386,7 @@ class ShardCache:
         try:
             if not lock.acquire_shared(self.lock_timeout) or not path.exists():
                 return None
-            return self._pin(digest, path, lock.detach())
+            return self._pin(digest, path, lock)
         finally:
             lock.close()
 
@@ -402,16 +396,19 @@ class ShardCache:
         path = self._shard_path(digest)
         if not path.exists():
             return False
-        if self._held_elsewhere(digest):
-            # Pinned by another process (or another thread's pin here):
-            # unlinking it would pull the shard out from under a reader.
-            return False
-        path.unlink()
+        lock = _DigestLock(self._lock_path(digest))
         try:
-            path.parent.rmdir()
-        except OSError:
-            pass
-        return True
+            if not lock.acquire_exclusive(0):
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
+            # Keep the bounded set of prefix directories: another digest
+            # may be installing into the same directory concurrently.
+            return True
+        finally:
+            lock.close()
 
     def evict(self, digest: str) -> bool:
         """Remove one shard if present and unpinned — by this process or by

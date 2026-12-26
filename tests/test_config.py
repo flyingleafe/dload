@@ -1,10 +1,17 @@
 import os
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 
+import dload
 from dload.config import Config, format_size, parse_size, write_config_file
 from dload.errors import ConfigError
+
+
+def test_runtime_version_matches_distribution():
+    assert dload.__version__ == version("dload-ml")
+
 
 # -- parse_size / format_size -------------------------------------------------
 

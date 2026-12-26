@@ -1,6 +1,7 @@
 import hashlib
 import multiprocessing
 import os
+import pickle
 import threading
 import time
 import uuid
@@ -29,6 +30,24 @@ def cache(tmp_path: Path, budget: int | None = None) -> ShardCache:
 
 def set_mtime(path: Path, when: float) -> None:
     os.utime(path, (when, when))
+
+
+def test_pre_locking_cache_pickle_can_read_and_fetch(tmp_path):
+    original = cache(tmp_path, budget=100)
+    existing = shard(b"already cached")
+    path = original.shards_dir / existing[0][:2] / existing[0]
+    path.parent.mkdir()
+    path.write_bytes(b"already cached")
+    # Serialize the fields written by 0.3.0, without a locks directory.
+    original.locks_dir.rmdir()
+    del original.locks_dir, original.lock_timeout
+    restored = pickle.loads(pickle.dumps(original))
+    with restored.ensure(*existing) as path:
+        assert path.read_bytes() == b"already cached"
+        if os.name == "posix":
+            assert not cache(tmp_path).evict(existing[0])
+    with restored.ensure(*shard(b"new shard")) as path:
+        assert path.read_bytes() == b"new shard"
 
 
 # -- basic hit/miss ----------------------------------------------------------
@@ -114,6 +133,40 @@ def test_entries_sorted_oldest_first(tmp_path):
 
     got = [d for d, _, _ in c.entries()]
     assert got == order
+
+
+@pytest.mark.parametrize("remove_directory", [False, True])
+def test_scan_survives_concurrent_eviction(tmp_path, monkeypatch, remove_directory):
+    c = cache(tmp_path)
+    with c.ensure(*shard(b"disappears")) as victim:
+        pass
+    with c.ensure(*shard(b"survives")) as survivor:
+        pass
+
+    if remove_directory:
+        iterdir = Path.iterdir
+
+        def race_listing(path):
+            if path == victim.parent:
+                victim.unlink()
+                path.rmdir()
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", race_listing)
+    else:
+        original_stat = Path.stat
+        # A file-type check can succeed before the size lookup races eviction.
+        is_file = Path.is_file
+        monkeypatch.setattr(Path, "is_file", lambda p: p == victim or is_file(p))
+
+        def race_stat(path, *args, **kwargs):
+            if path == victim:
+                victim.unlink()
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", race_stat)
+
+    assert [(d, n) for d, n, _ in c.entries()] == [(survivor.name, len(b"survives"))]
 
 
 # -- pinning survives eviction pressure ---------------------------------------
@@ -287,6 +340,54 @@ def _await_file(path: Path, timeout: float = 30.0) -> None:
     while not path.exists():
         assert time.monotonic() < deadline, f"{path} never appeared"
         time.sleep(0.01)
+
+
+def test_eviction_excludes_new_pin_until_unlink(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    evictor = cache(tmp_path)
+    reader = ShardCache(tmp_path, None, lock_timeout=0)
+    digest, size, fetch = shard(b"race at unlink")
+    with evictor.ensure(digest, size, fetch) as target:
+        pass
+
+    unlink = Path.unlink
+
+    def race_unlink(path, *args, **kwargs):
+        if path == target:
+            assert reader.pin_existing(digest) is None
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", race_unlink)
+    assert evictor.evict(digest)
+    assert not reader.contains(digest)
+
+
+def test_miss_loser_reads_while_winner_still_pinned(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    winner = cache(tmp_path)
+    loser = ShardCache(tmp_path, None, lock_timeout=1)
+    digest, size, fetch = shard(b"one download")
+    flock = fcntl.flock
+    pins = []
+
+    def race_election(fd, op):
+        if op & fcntl.LOCK_EX and not pins:
+            # Another worker installs after our miss, before our exclusive try.
+            monkeypatch.setattr(fcntl, "flock", flock)
+            pins.append(winner.ensure(digest, size, fetch))
+        return flock(fd, op)
+
+    def duplicate(path):
+        pytest.fail("loser downloaded an already pinned shard")
+
+    monkeypatch.setattr(fcntl, "flock", race_election)
+    try:
+        with loser.ensure(digest, size, duplicate) as path:
+            assert path.read_bytes() == b"one download"
+            assert pins[0].path == path
+    finally:
+        for pin in pins:
+            pin.release()
 
 
 def test_concurrent_processes_fetch_a_shard_once(tmp_path):

@@ -18,6 +18,16 @@ Typical usage:
 """
 
 from . import codecs
+from .access import FieldRef, SampleRef, pack_index
+from .catalog import Catalog, Table, col
+from .codecs import Codec
+from .dataset import DatasetView
+from .execution import Execution, Run
+from .planning import Cardinality, ExecutionPlan, SourcePlan
+from .indexes import Index
+from .io_policy import OfflineError, ReadBudgetExceeded
+from .pack import PackIndex
+from .recipe import Recipe, transform
 from .config import Config, format_size, parse_size
 from .errors import (
     CacheFullError,
@@ -47,9 +57,28 @@ from .pipeline import (
 from .pipeline import zip_streams as zip  # noqa: A004 — deliberate: dload.zip
 from .repo import Dataset, Repository
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 __all__ = [
+    "Cardinality",
+    "Execution",
+    "ExecutionPlan",
+    "Run",
+    "SourcePlan",
+    "Catalog",
+    "Codec",
+    "DatasetView",
+    "FieldRef",
+    "Index",
+    "OfflineError",
+    "PackIndex",
+    "ReadBudgetExceeded",
+    "Recipe",
+    "SampleRef",
+    "Table",
+    "col",
+    "pack_index",
+    "transform",
     "CacheFullError",
     "Config",
     "ConfigError",

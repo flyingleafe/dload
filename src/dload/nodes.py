@@ -11,16 +11,20 @@ combinators built over them in `pipeline.py` (`map`, `filter`, `batch`,
 `take`, `concat`, `window`, `choice`, `maybe`, `star_map`, `zip`).
 
 Nodes receive everything they need at iteration time through a `_Ctx`
-(directives, executor pool, epoch, worker identity) — see `pipeline.py`.
+(directives, executor pool, epoch, lane identity) — see `execution.py`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import random
+import threading
+from array import array
+from bisect import bisect_right
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
 from .pack import PackReader, Sample
@@ -29,73 +33,200 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from .cache import PinnedShard
+    from .dataset import Dataset
+    from .execution import _Ctx
     from .manifest import ShardInfo
-    from .pipeline import _Ctx
-    from .repo import Dataset
 
 _MAX_OPEN_READERS = 64
+_GLOBAL_DOWNLOADS = 8  # background downloads in flight for a global shuffle
+_END = object()
+
+ORDERS = ("sequential", "shuffled", "global")
+
+Unit = tuple["ShardInfo", Sequence[int] | None]
+"""A shard and the positions to read from it (None = all): what a source
+schedules, prefetches and hands to lanes as a whole."""
+
+
+def stable_seed(*parts: object) -> int:
+    """64-bit seed hashed from the `repr` of `parts`."""
+    return int.from_bytes(hashlib.sha256(repr(parts).encode()).digest()[:8], "big")
+
+
+def derive_rng(seed: int | None, *salt: object) -> random.Random:
+    """Deterministic child RNG from (seed, *salt); fresh entropy if seed is None."""
+    if seed is None:
+        return random.Random()
+    return random.Random(stable_seed(seed, *salt))
 
 
 class Node:
     children: tuple["Node", ...] = ()
     seed: int | None = None  # set by stochastic nodes; read by _Ctx.rng_for
+    # Stands in for a missing seed. Drawn once at construction and pickled to
+    # workers, so all of them agree and an epoch can be replayed.
+    auto_seed: int | None = None
+
+    @property
+    def rng_seed(self) -> int | None:
+        return self.auto_seed if self.seed is None else self.seed
 
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:
         raise NotImplementedError
 
 
-@dataclass(frozen=True)
 class _Directive:
-    """Planner's instruction to one source for one iteration."""
+    """Planner's instruction to one occurrence of a source in one lane."""
 
-    order: str  # "sequential" | "shuffled" | "global"
-    rng: random.Random | None  # shard/sample order rng (same across workers)
+    def __init__(self, order: str, seed: int | None = None, *salt: object) -> None:
+        self.order = order
+        self._key = (seed, *salt)
+        self._rng = None if order == "sequential" else derive_rng(seed, *salt)
+        self._cycle = 0
+
+    def next_cycle(self, num_lanes: int) -> random.Random | None:
+        """The order rng for the next pass over the source (`repeat` makes
+        several). One lane just keeps drawing from the same rng. With more,
+        each lane has drawn a different amount for its own shards by the end
+        of a pass, so later passes restart from a common seed; otherwise the
+        lanes would disagree on the shard order and drop or duplicate shards."""
+        cycle, self._cycle = self._cycle, self._cycle + 1
+        if cycle and num_lanes > 1 and self.order == "shuffled":
+            return derive_rng(*self._key, "cycle", cycle)
+        return self._rng
+
+
+class _OpenShards:
+    """LRU of open pack readers, each with the pin that keeps its file."""
+
+    def __init__(self) -> None:
+        self._open: OrderedDict[str, tuple[PackReader, PinnedShard]] = OrderedDict()
+
+    def get(self, digest: str) -> PackReader | None:
+        entry = self._open.get(digest)
+        if entry is None:
+            return None
+        self._open.move_to_end(digest)
+        return entry[0]
+
+    def add(self, pinned: "PinnedShard") -> PackReader:
+        try:
+            reader = PackReader(pinned.path)
+        except BaseException:
+            pinned.release()
+            raise
+        self._open[pinned.digest] = (reader, pinned)
+        return reader
+
+    def trim(self, keep: int) -> None:
+        while len(self._open) > keep:
+            _, (reader, pinned) = self._open.popitem(last=False)
+            reader.close()
+            pinned.release()
 
 
 class SourceNode(Node):
-    def __init__(self, dataset: "Dataset", prefetch: int = 3) -> None:
+    """Shard-backed leaf, split across lanes.
+
+    `order` is "sequential" (which a `.shuffle()` above may override, see
+    `planning.bind`), "shuffled" (shard order and order within each shard) or
+    "global" (one uniform permutation; the data must fit the cache). An
+    explicit order depends only on the seed, the epoch and the data, not on
+    the operators around the source.
+    """
+
+    order = "sequential"  # for pickles that predate the attribute
+
+    def __init__(
+        self,
+        dataset: "Dataset",
+        prefetch: int = 3,
+        order: str = "sequential",
+        seed: int | None = None,
+    ) -> None:
+        if order not in ORDERS:
+            raise ValueError(f"order must be one of {ORDERS}, got {order!r}")
+        if order == "sequential" and seed is not None:
+            raise ValueError("seed has no effect with order='sequential'")
         self.dataset = dataset
         self.prefetch = max(2, prefetch)
+        self.order = order
+        self.seed = seed
+        if order != "sequential" and seed is None:
+            self.auto_seed = random.getrandbits(63)
+
+    def units(self, order: str) -> list[Unit]:
+        """What there is to schedule, before any shuffling."""
+        groups = list(self.dataset._groups())
+        if order == "sequential" or self.dataset is self.dataset._base:
+            return groups
+        # The selection order is about to be destroyed anyway, so visit each
+        # shard once even if the selection returns to it.
+        merged: dict[str, tuple[ShardInfo, list[Sequence[int]]]] = {}
+        for shard, positions in groups:
+            if positions is None:
+                positions = range(shard.num_samples)
+            merged.setdefault(shard.digest, (shard, []))[1].append(positions)
+        if len(merged) == len(groups):
+            return groups
+        return [
+            (shard, tuple(itertools.chain.from_iterable(parts)))
+            for shard, parts in merged.values()
+        ]
+
+    def revisits(self, units: list[Unit]) -> bool:
+        """Whether a selection returns to a shard it has already left."""
+        return self.dataset is not self.dataset._base and len(
+            {shard.digest for shard, _ in units}
+        ) < len(units)
 
     def iterate(self, ctx: "_Ctx") -> Iterator[Sample]:
         d = ctx.directives[self]
-        shards = list(self.dataset.manifest.shards)
+        rng = d.next_cycle(ctx.num_lanes)
+        units = self.units(d.order)
         if d.order == "global":
-            # Workers split the *sample* permutation, not the shard list —
+            # Lanes split the *sample* permutation, not the shard list —
             # slicing shards first would degrade the promised whole-dataset
-            # permutation into per-worker permutations of disjoint subsets.
-            yield from self._iterate_global(ctx, shards, d)
+            # permutation into per-lane permutations of disjoint subsets.
+            assert rng is not None
+            yield from self._iterate_global(ctx, units, rng)
         else:
-            if d.order == "shuffled":
-                assert d.rng is not None
-                d.rng.shuffle(shards)
+            if rng is not None:
+                rng.shuffle(units)
             yield from self._iterate_windowed(
-                ctx, shards[ctx.worker :: ctx.num_workers], d
+                ctx, units[ctx.lane :: ctx.num_lanes], rng
             )
 
     def _iterate_windowed(
-        self, ctx: "_Ctx", shards: list["ShardInfo"], d: _Directive
+        self, ctx: "_Ctx", units: list[Unit], rng: random.Random | None
     ) -> Iterator[Sample]:
         repo = self.dataset.repo
+        fields = self.dataset._projection
+        keep = self.prefetch if self.revisits(units) else 0
+        readers = _OpenShards()
         pending: deque[Future[PinnedShard]] = deque()
         idx = 0
         try:
-            while idx < len(shards) or pending:
-                while idx < len(shards) and len(pending) < self.prefetch:
-                    pending.append(ctx.pool.submit(repo.open_shard, shards[idx]))
+            while idx < len(units) or pending:
+                while idx < len(units) and len(pending) < self.prefetch:
+                    pending.append(ctx.submit(repo.open_shard, units[idx][0]))
                     idx += 1
+                positions = units[idx - len(pending)][1]
                 pinned = pending.popleft().result()
-                try:
-                    with PackReader(pinned.path) as reader:
-                        order: Sequence[int] = range(len(reader))
-                        if d.order == "shuffled":
-                            assert d.rng is not None
-                            order = d.rng.sample(range(len(reader)), len(reader))
-                        for i in order:
-                            yield reader.read(i)
-                finally:
+                reader = readers.get(pinned.digest)
+                if reader is None:
+                    reader = readers.add(pinned)
+                else:
                     pinned.release()
+                if positions is None:
+                    positions = range(len(reader))
+                if rng is not None:
+                    positions = rng.sample(positions, len(positions))
+                for i in positions:
+                    yield reader.read(i, fields)
+                readers.trim(keep)
         finally:
+            readers.trim(0)
             for f in pending:
                 if not f.cancel():
                     try:
@@ -104,52 +235,72 @@ class SourceNode(Node):
                         pass
 
     def _iterate_global(
-        self, ctx: "_Ctx", shards: list["ShardInfo"], d: _Directive
+        self, ctx: "_Ctx", units: list[Unit], rng: random.Random
     ) -> Iterator[Sample]:
-        """True uniform permutation across the (locally materialized) dataset."""
+        """True uniform permutation across the (locally materialized) data."""
         repo = self.dataset.repo
-        assert d.rng is not None
-        prefetches = [
-            ctx.pool.submit(lambda s=s: repo.open_shard(s).release())
-            for s in shards[ctx.worker :: ctx.num_workers]
-        ]
-        # The permutation is built over the whole dataset with the shared
-        # (seed, epoch)-derived rng, so every worker computes the same one;
-        # each then serves its stripe of it.
-        order = [(si, j) for si, s in enumerate(shards) for j in range(s.num_samples)]
-        d.rng.shuffle(order)
-        order = order[ctx.worker :: ctx.num_workers]
-        readers: OrderedDict[int, tuple[PackReader, PinnedShard]] = OrderedDict()
+        fields = self.dataset._projection
+
+        # Lanes warm the cache together, each downloading its own stripe. A
+        # finished download queues the next one, which bounds what is in
+        # flight and leaves the pool available to other sources.
+        stripe = iter(units[ctx.lane :: ctx.num_lanes])
+        stripe_lock = threading.Lock()
+        stopped = threading.Event()
+
+        def warm() -> None:
+            with stripe_lock:
+                unit = next(stripe, None)
+            if unit is None or stopped.is_set():
+                return
+            repo.open_shard(unit[0]).release()
+            if not stopped.is_set():
+                try:
+                    ctx.submit(warm)
+                except RuntimeError:
+                    pass  # The pool shut down in between.
+
+        # Every lane draws the same permutation of the whole selection from
+        # the shared rng and serves its own stripe. Flat machine integers:
+        # this is the one structure that grows with the dataset.
+        ends = list(
+            itertools.accumulate(
+                shard.num_samples if positions is None else len(positions)
+                for shard, positions in units
+            )
+        )
+        total = ends[-1] if ends else 0
+        order = array("I" if total < 1 << 32 else "Q", range(total))
+        rng.shuffle(order)
+        if ctx.num_lanes > 1:
+            order = order[ctx.lane :: ctx.num_lanes]
+
+        readers = _OpenShards()
         try:
-            for si, j in order:
-                entry = readers.get(si)
-                if entry is None:
-                    pinned = repo.open_shard(shards[si])
-                    entry = (PackReader(pinned.path), pinned)
-                    readers[si] = entry
-                    if len(readers) > _MAX_OPEN_READERS:
-                        old_reader, old_pin = readers.popitem(last=False)[1]
-                        old_reader.close()
-                        old_pin.release()
-                else:
-                    readers.move_to_end(si)
-                yield entry[0].read(j)
+            for _ in range(_GLOBAL_DOWNLOADS):
+                ctx.submit(warm)
+            for flat in order:
+                u = bisect_right(ends, flat)
+                shard, positions = units[u]
+                i = flat - (ends[u - 1] if u else 0)
+                reader = readers.get(shard.digest)
+                if reader is None:
+                    readers.trim(_MAX_OPEN_READERS - 1)
+                    reader = readers.add(repo.open_shard(shard))
+                yield reader.read(i if positions is None else positions[i], fields)
         finally:
-            for reader, pinned in readers.values():
-                reader.close()
-                pinned.release()
-            for f in prefetches:
-                f.cancel()
+            stopped.set()
+            readers.trim(0)
 
 
 class IterableSourceNode(Node):
     """Non-shard leaf: lifts any iterable (or iterable factory) into the DAG.
 
-    Invisible to the planner — no shards, zero feasibility cost. By default
-    the stream is REPLICATED in every DataLoader worker (each worker starts
-    it from scratch), which is right for generative/control/random side
-    streams and wrong for a primary dataset; `shard=True` gives each worker
-    an interleaved `islice` of one logical stream instead.
+    No shards, zero feasibility cost. By default the stream is REPLICATED in
+    every lane, i.e. in every DataLoader worker of every rank (each starts it
+    from scratch), which is right for generative/control/random side streams
+    and wrong for a primary dataset; `shard=True` gives each lane an
+    interleaved `islice` of one logical stream instead.
     """
 
     def __init__(
@@ -161,8 +312,8 @@ class IterableSourceNode(Node):
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:
         src = self.source() if callable(self.source) else self.source
         it = iter(src)
-        if self.shard and ctx.num_workers > 1:
-            yield from itertools.islice(it, ctx.worker, None, ctx.num_workers)
+        if self.shard and ctx.num_lanes > 1:
+            yield from itertools.islice(it, ctx.lane, None, ctx.num_lanes)
         else:
             yield from it
 
@@ -171,14 +322,16 @@ class RandomNode(Node):
     """Endless uniform floats in [0, 1) — randomness as a stream.
 
     Draws come from `ctx.rng_for(self)`, i.e. deterministic per
-    (seed, epoch, worker, node position) — the same derivation `mix` and
-    the shuffle buffer use. Per-worker divergence is intentional: this node
+    (seed, epoch, lane, node position) — the same derivation `mix` and
+    the shuffle buffer use. Per-lane divergence is intentional: this node
     never participates in shard-order derivation, which is the only flow
-    that must stay worker-free.
+    that must stay lane-free.
     """
 
     def __init__(self, seed: int | None) -> None:
         self.seed = seed
+        if seed is None:
+            self.auto_seed = random.getrandbits(63)
 
     def iterate(self, ctx: "_Ctx") -> Iterator[float]:
         rng = ctx.rng_for(self)
@@ -220,34 +373,30 @@ class ShuffleNode(Node):
         self.buffer_size = buffer_size
         self.seed = seed
         self.full = full
-        # Shard order must agree across DataLoader worker processes even
-        # without a user seed, or slicing shards[worker::n] duplicates and
-        # drops shards. Drawn once here, shipped to workers via pickling.
         self.auto_seed = random.getrandbits(63)
 
-    @property
-    def order_seed(self) -> int:
-        return self.auto_seed if self.seed is None else self.seed
-
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:
-        upstream = self.children[0].iterate(ctx)
-        if self.full or self.buffer_size <= 1:
-            yield from upstream
-            return
-        rng = ctx.rng_for(self)
-        buf: list[Any] = []
-        for item in upstream:
-            if len(buf) < self.buffer_size:
-                buf.append(item)
-                continue
-            i = rng.randrange(len(buf))
-            buf[i], item = item, buf[i]
-            yield item
+        with closing(self.children[0].iterate(ctx)) as upstream:  # type: ignore[type-var]
+            if self.full or self.buffer_size <= 1:
+                yield from upstream
+                return
+            rng = ctx.rng_for(self)
+            buf: list[Any] = []
+            for item in upstream:
+                if len(buf) < self.buffer_size:
+                    buf.append(item)
+                    continue
+                i = rng.randrange(len(buf))
+                buf[i], item = item, buf[i]
+                yield item
         rng.shuffle(buf)
         yield from buf
 
 
 class RepeatNode(Node):
+    """Re-opens its child per cycle. An endless repeat ends at the first
+    cycle that yields nothing; it would otherwise spin forever."""
+
     def __init__(self, child: Node, times: int | None) -> None:
         self.children = (child,)
         self.times = times
@@ -255,7 +404,13 @@ class RepeatNode(Node):
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:
         count = 0
         while self.times is None or count < self.times:
-            yield from self.children[0].iterate(ctx)
+            with closing(self.children[0].iterate(ctx)) as cycle:  # type: ignore[type-var]
+                first = next(cycle, _END)
+                if first is not _END:
+                    yield first
+                    yield from cycle
+                elif self.times is None:
+                    return
             count += 1
 
 
@@ -278,6 +433,8 @@ class MixNode(Node):
         if len(self.weights) != len(self.children):
             raise ValueError("weights must match the number of pipelines")
         self.seed = seed
+        if seed is None:
+            self.auto_seed = random.getrandbits(63)
         self.until = until
 
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:

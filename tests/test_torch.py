@@ -12,6 +12,7 @@ runs in torch-free environments.
 # ruff: noqa: E402
 from __future__ import annotations
 
+import logging
 import pickle
 from pathlib import Path
 
@@ -21,6 +22,8 @@ import pytest
 pytest.importorskip("torch", reason="torch not installed")
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as tmp_mp
 import torch.utils.data as tud
 
 from dload.cache import ShardCache
@@ -189,6 +192,126 @@ def test_persistent_workers_two_epochs(tmp_path):
     iterable_dataset.set_epoch(1)
     items = list(loader)
     assert [it["idx"] for it in items] == orders[1]
+
+
+# -- start methods, lanes and steps ----------------------------------------------
+
+
+def order_of(loader) -> list[int]:
+    return [int(it["idx"]) for it in loader]
+
+
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+def test_persistent_workers_see_new_epochs_under_any_start_method(tmp_path, method):
+    dataset = build_dataset(tmp_path)
+    pipe = dataset.samples().shuffle(buffer_size=16, seed=0).map(decode)
+    adapted = as_iterable_dataset(pipe)
+    loader = tud.DataLoader(
+        adapted,
+        batch_size=None,
+        num_workers=2,
+        persistent_workers=True,
+        multiprocessing_context=method,
+    )
+    orders = []
+    for epoch in (0, 1, 0):
+        adapted.set_epoch(epoch)
+        orders.append(order_of(loader))
+        assert sorted(orders[-1]) == list(range(N_SAMPLES))
+    assert orders[0] == orders[2] != orders[1]
+
+
+def test_fixed_lanes_deliver_one_order_for_any_worker_count(tmp_path):
+    dataset = build_dataset(tmp_path)
+    pipe = dataset.samples().shuffle(buffer_size=8, seed=0).map(decode)
+
+    def run(num_workers):
+        adapted = as_iterable_dataset(pipe, lanes=4, steps=50)
+        adapted.set_epoch(3)
+        return order_of(
+            tud.DataLoader(adapted, batch_size=None, num_workers=num_workers)
+        )
+
+    assert run(0) == run(1) == run(2) == run(4)
+    assert len(run(2)) == 50
+
+
+def test_explicit_rank_partitions_without_a_process_group(tmp_path):
+    dataset = build_dataset(tmp_path)
+    pipe = dataset.samples().map(decode)
+    parts = [
+        order_of(
+            tud.DataLoader(
+                as_iterable_dataset(pipe, rank=r, world_size=2),
+                batch_size=None,
+                num_workers=2,
+            )
+        )
+        for r in range(2)
+    ]
+    assert sorted(parts[0] + parts[1]) == list(range(N_SAMPLES))
+    with pytest.raises(ValueError, match="together"):
+        as_iterable_dataset(pipe, rank=1)
+    with pytest.raises(ValueError):
+        as_iterable_dataset(pipe, rank=2, world_size=2)
+
+
+def test_warns_when_launched_distributed_but_not_initialized(
+    tmp_path, monkeypatch, caplog
+):
+    adapted = as_iterable_dataset(build_dataset(tmp_path).samples())
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with caplog.at_level(logging.WARNING, logger="dload"):
+        next(iter(adapted))
+    assert "not initialized" in caplog.text
+
+
+# -- a real process group --------------------------------------------------------
+
+
+def _rank_main(rank, world_size, root, adapted, method):
+    """One training process: it learns its rank from torch.distributed only,
+    after the adapter was built."""
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root}/init", rank=rank, world_size=world_size
+    )
+    try:
+        epochs = []
+        for epoch in range(2):
+            adapted.set_epoch(epoch)
+            loader = tud.DataLoader(
+                adapted,
+                batch_size=None,
+                num_workers=2,
+                multiprocessing_context=method,
+            )
+            seen = []
+            for item in loader:
+                # As in a DDP step: hangs or fails unless all ranks take part.
+                dist.all_reduce(torch.ones(1))
+                seen.append(int(item["idx"]))
+            epochs.append(seen)
+            dist.barrier()  # The epoch counter is shared between these ranks.
+        torch.save(epochs, f"{root}/rank{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+def test_process_group_ranks_split_the_data_and_stay_in_step(tmp_path, method):
+    dataset = build_dataset(tmp_path)
+    pipe = dataset.samples().shuffle(buffer_size=4, seed=0).map(decode)
+    # Fewer than any rank holds, so nothing may repeat.
+    adapted = as_iterable_dataset(pipe, steps=20)
+    tmp_mp.spawn(  # type: ignore[attr-defined]
+        _rank_main, args=(2, str(tmp_path), adapted, method), nprocs=2
+    )
+    ranks = [torch.load(f"{tmp_path}/rank{r}.pt") for r in range(2)]
+    for epoch in range(2):
+        a, b = ranks[0][epoch], ranks[1][epoch]
+        assert len(a) == len(b) == 20
+        assert len({*a, *b}) == 40
+    assert ranks[0][0] != ranks[0][1]
 
 
 # -- picklability ----------------------------------------------------------------

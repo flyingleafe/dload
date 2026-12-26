@@ -1,6 +1,7 @@
 import hashlib
 import struct
 
+import msgpack
 import pytest
 
 from dload.errors import PackFormatError
@@ -287,6 +288,83 @@ def test_reader_context_manager_closes(tmp_path):
     # closed file should raise on further use
     with pytest.raises(ValueError):
         r.read(0)
+
+
+def encode_pack(payload: bytes, index: object) -> bytes:
+    """A DLOADPK1 file built from the documented layout, not by PackWriter."""
+    encoded = msgpack.packb(index, use_bin_type=True)
+    assert encoded is not None
+    return payload + encoded + struct.pack("<Q", len(encoded)) + b"DLOADPK1"
+
+
+def test_format_is_stable_on_disk(tmp_path):
+    expected = encode_pack(
+        b"hello{}world",
+        {
+            "keys": ["a", "b"],
+            "samples": [{"audio": [0, 5], "meta": [5, 2]}, {"audio": [7, 5]}],
+        },
+    )
+    p = tmp_path / "shard.pack"
+    w = PackWriter(p)
+    w.add("a", {"audio": b"hello", "meta": b"{}"})
+    w.add("b", {"audio": b"world"})
+    w.finish()
+    assert p.read_bytes() == expected
+
+    with PackReader(p) as r:
+        assert list(r) == [
+            ("a", {"audio": b"hello", "meta": b"{}"}),
+            ("b", {"audio": b"world"}),
+        ]
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [{"x": [0, 6]}],
+        [{"x": [6, 0]}],
+        [{"x": [-1, 2]}],
+        [{"x": [3, -1]}],
+        [{"x": [0]}],
+        [{"x": [0, 1.5]}],
+        [{"x": "ab"}],
+        [["x"]],
+        [],
+    ],
+)
+def test_index_not_describing_the_payload_raises(tmp_path, samples):
+    p = tmp_path / "shard.pack"
+    p.write_bytes(encode_pack(b"hello", {"keys": ["a"], "samples": samples}))
+    with pytest.raises(PackFormatError):
+        PackReader(p)
+
+
+def test_duplicate_keys_stay_addressable_by_position(tmp_path):
+    p = tmp_path / "shard.pack"
+    w = PackWriter(p)
+    for i, key in enumerate(["dup", "x", "dup", "dup"]):
+        w.add(key, {"v": bytes([i])})
+    w.finish()
+
+    with PackReader(p) as r:
+        assert r.index.positions("dup") == [0, 2, 3]
+        assert r.index.positions("absent") == []
+        assert [r.read(i)[1]["v"] for i in range(4)] == [b"\0", b"\1", b"\2", b"\3"]
+        assert r.read_key("dup") == ("dup", {"v": b"\3"})
+
+
+def test_read_selected_fields(tmp_path):
+    p = tmp_path / "shard.pack"
+    w = PackWriter(p)
+    w.add("a", {"x": b"1", "y": b"22", "z": b"333"})
+    w.finish()
+
+    with PackReader(p) as r:
+        assert r.read(0, ["z", "x"]) == ("a", {"z": b"333", "x": b"1"})
+        assert r.read(0, []) == ("a", {})
+        with pytest.raises(KeyError):
+            r.read(0, ["nope"])
 
 
 def test_magic_constant_matches_docstring():

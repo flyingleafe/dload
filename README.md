@@ -75,6 +75,49 @@ Config resolution per setting: env → `./dload.toml` (project) →
 `auto` = half the free disk). Credentials always come from the standard
 AWS chain.
 
+## Browse before training
+
+```python
+from dload import Repository, col
+
+repo = Repository.open(root=".")      # dload.toml, relative cache and dload.lock
+repo.catalog()                       # notebook table: pins, else remote inventory
+ds = repo.dataset("birds")
+ds.table(limit=8)                    # bounded description, not eight decoded items
+ds.ref(0).fields                     # stored names, no decoding
+ds.ref(0).field("json").json()        # one field, not an entire shard
+ds[0]                                # raw sample unless a codec is registered
+```
+
+`Repository.local("scratch")` needs no credentials. `repo.catalog("cached")`
+works offline. An explicit `repo.catalog("remote")` lists latest versions;
+`repo.catalog("pinned", details=False)` only reads the lockfile. Use
+`.to_pandas()` on a table with `pip install 'dload-ml[pandas]'`.
+
+For `tdframe-v1` recordings install `dload-ml[tdseries]`:
+
+```python
+from dload.integrations.tdseries import FrameCodec
+
+repo.register(FrameCodec())
+ds = repo.dataset("recordings")
+ds.index(remote=True)                # try a published metadata index
+ds.build_index()                      # finish it locally if missing
+flights = ds.where(col("duration_s") > 30, split="flight")
+flights.table()
+with repo.read_budget("10MB") as io:
+    clip = flights.preview(0, channels=0, start_s=2, duration_s=1)
+print(io.stats)
+pipe = flights.stream(order="shuffled", seed=0)  # decoded Frames
+```
+
+Indexing is explicit: a cold build may read every pack footer and many
+descriptors. `max_shards=1` bounds each build call. `ds.publish_index()`
+shares the complete index without rewriting the snapshot. A view keeps
+its parent's version, ordering and duplicates. `ds.samples()` always
+streams raw bytes, even when `ds[0]` is decoded. See the
+[inspection and execution guide](TUTORIAL.md#10-inspection-and-views).
+
 ## CLI
 
 ```bash
@@ -152,8 +195,11 @@ for epoch in range(10):
     for batch in loader: ...
 ```
 
-Workers split the planned shard order between them — no duplicate
-downloads, exact coverage per epoch.
+Workers and distributed ranks split the source order. Set explicit shuffle
+seeds across ranks and use `steps=` on the adapter when equal rank lengths
+matter. `pipe.plan(dload.Execution(num_workers=4))` reports residency,
+estimated cold transfers, cardinality and risks. `pipe.run()` supports
+deterministic replay checkpoints; it does not capture a DataLoader's queues.
 
 ## Examples
 
@@ -180,6 +226,6 @@ core end-to-end, and a full CLI walkthrough. Start with
 Architecture notes live in [DESIGN.md](DESIGN.md). The short version: the
 remote is dumb object storage, manifests are immutable JSON, shards are
 immutable content-addressed packs with a msgpack footer index, the local
-cache is a directory of shards with mtime-LRU eviction and in-process pins,
+cache is a directory of shards with mtime-LRU eviction and file-backed pins,
 and the pipeline planner turns "what you declared" into "which shards, in
 what order, how far ahead to prefetch, and does it fit this machine".

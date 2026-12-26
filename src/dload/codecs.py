@@ -8,7 +8,30 @@ from __future__ import annotations
 
 import io
 import json
-from typing import Any
+from typing import Any, Protocol, TypeVar
+
+from .pack import Sample
+
+T_co = TypeVar("T_co", covariant=True)
+
+
+class Codec(Protocol[T_co]):
+    """An explicitly trusted local decoder, identified by manifest layout.
+
+    Optional hooks: encode(item) -> fields, describe(ref) -> metadata,
+    describe_item(key, item) -> metadata, preview(ref, **options) -> excerpt.
+    Bump version when the decoded meaning changes.
+    """
+
+    @property
+    def layout(self) -> str: ...
+
+    def decode(self, sample: Sample) -> T_co: ...
+
+
+def decode(codec: Codec[T_co], sample: Sample) -> T_co:
+    """Module-level wrapper keeps typed streams spawn-safe and fingerprintable."""
+    return codec.decode(sample)
 
 
 def json_bytes(obj: Any) -> bytes:

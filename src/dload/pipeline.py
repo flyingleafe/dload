@@ -5,46 +5,47 @@ return new pipelines; nothing touches storage until iteration.
 `iter(pipeline)`:
 
 1. plans shard visit orders for every dataset source (shuffled per epoch
-   when a `shuffle` sits above the source),
+   when a `shuffle` orders the source),
 2. checks feasibility: the required resident set (prefetch windows, or the
-   whole dataset for `shuffle(full=True)`) must fit the cache budget —
+   whole dataset for a global shuffle) must fit the cache budget —
    violations raise `InfeasiblePipelineError` *before* any data moves,
 3. executes with a background prefetcher: shards are downloaded ahead of
    the consumer, pinned while in the window, and released to LRU eviction
    once consumed — the sliding-window behavior on small disks, and plain
    warm-cache reads once everything fits locally.
 
-Randomness model: `shuffle(buffer_size=N, seed=s)` shuffles the shard visit
-order of every source below it (per epoch), shuffles sample order inside
-each shard, and applies a size-N streaming shuffle buffer at its own
-position. `shuffle(full=True)` yields a true uniform permutation of the
-whole dataset and therefore requires it to fit the cache budget; it must be
-applied directly to `Dataset.samples()`.
+Randomness model: a source has an order (`samples(order=..., seed=...)`) and
+`shuffle` has a buffer. `shuffle(buffer_size=N, seed=s)` applies a size-N
+streaming shuffle buffer at its own position and, for convenience, also
+shuffles the shard visit order (per epoch) and the sample order inside each
+shard of the sources below it that have no order of their own. It does so
+only through operators that treat items independently (`map`, `filter`,
+`flat_map`, `concat`, `repeat`, ...), not through those built on neighbouring
+items (`take`, `batch`, `window`, `zip`, ...). `shuffle(full=True)` yields a
+true uniform permutation of the whole dataset and therefore requires it to
+fit the cache budget; it must be applied directly to `Dataset.samples()`.
 
-Determinism: with a seed set, sample order is a pure function of
-(seed, epoch, worker); epoch advances on every re-iteration (or is set
-explicitly via the torch adapter's `set_epoch`). Without a seed, each
-shuffle draws a random seed once at construction time, so orders differ
-between pipelines but remain consistent across the DataLoader worker
-processes that share one pipeline.
+Determinism: with seeds set, the stream is a pure function of the seeds, the
+epoch and the lane (see `execution.py`). `iter_epoch`, `run` and `plan` take
+the epoch explicitly; plain `iter(pipeline)` uses a counter that advances on
+every re-iteration. Without a seed, each stochastic node draws a random seed
+once at construction time, so orders differ between pipelines but remain
+consistent across the DataLoader worker processes that share one pipeline.
 
 The derived-stream identity (`Pipeline.fingerprint`) lives in
-`fingerprint.py`; the node classes live in `nodes.py`.
+`fingerprint.py`, the node classes in `nodes.py`, the planner in
+`planning.py` and epochs, workers and cursors in `execution.py`.
 """
 
 from __future__ import annotations
 
-import hashlib
-import logging
+import math
 import random
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .config import format_size
-from .errors import InfeasiblePipelineError
+from .execution import Execution, Run, start
 from .fingerprint import fingerprint_structure
 from .nodes import (
     IterableSourceNode,
@@ -53,17 +54,21 @@ from .nodes import (
     RandomNode,
     RepeatNode,
     ShuffleNode,
-    SourceNode,
+    SourceNode,  # noqa: F401 — early pickles look all node classes up here
     TransformNode,
-    _Directive,
+    stable_seed,
 )
-
-if TYPE_CHECKING:
-    from .cache import ShardCache
-
-logger = logging.getLogger("dload")
-
-_MAX_POOL_WORKERS = 32
+from .planning import (
+    UNKNOWN,
+    Cardinality,
+    ExecutionPlan,
+    PlanReport,
+    bind,
+    feasibility,
+    make_plan,
+    total,
+    traits,
+)
 
 
 def seeded(*parts: object) -> int:
@@ -75,8 +80,7 @@ def seeded(*parts: object) -> int:
         random.Random(dload.seeded(key, "crop")).randrange(n)
         np.random.default_rng(dload.seeded(key, "snr")).uniform(0, 20)
     """
-    material = repr(parts).encode()
-    return int.from_bytes(hashlib.sha256(material).digest()[:8], "big")
+    return stable_seed(*parts)
 
 
 def seeded_rng(*parts: object) -> random.Random:
@@ -84,33 +88,91 @@ def seeded_rng(*parts: object) -> random.Random:
     return random.Random(seeded(*parts))
 
 
-def _derive_rng(seed: int | None, *salt: object) -> random.Random:
-    """Deterministic child RNG from (seed, *salt); fresh entropy if seed is None."""
-    if seed is None:
-        return random.Random()
-    return random.Random(seeded(seed, *salt))
-
-
 # --------------------------------------------------------------------------
-# combinator bodies (module-level so pipelines pickle to spawn workers)
+# combinator bodies (module-level so pipelines pickle to spawn workers),
+# preceded by the output counts the planner derives from their input counts
 
 
+def _count_same(_fn: Any, c: Cardinality) -> Cardinality:
+    return c
+
+
+def _count_filter(_pred: Any, c: Cardinality) -> Cardinality:
+    return Cardinality(0, c.max)
+
+
+def _count_flat_map(_fn: Any, c: Cardinality) -> Cardinality:
+    return UNKNOWN if c.max else c
+
+
+def _count_scan(_fn: Any, _init: Any, c: Cardinality) -> Cardinality:
+    return c
+
+
+def _groups_of(size: int, n: float, *, partial_last: bool) -> float:
+    if n == math.inf:
+        return n
+    return -(-n // size) if partial_last else n // size
+
+
+def _count_batch(
+    size: int, _collate: Any, drop_last: bool, c: Cardinality
+) -> Cardinality:
+    return Cardinality(*(_groups_of(size, n, partial_last=not drop_last) for n in c))
+
+
+def _count_window(
+    size: int, stride: int, drop_last: bool, c: Cardinality
+) -> Cardinality:
+    def windows(n: float) -> float:
+        if not drop_last and stride >= size:
+            return _groups_of(stride, n, partial_last=True)
+        if n < size:
+            return int(n > 0 and not drop_last)
+        return _groups_of(stride, n - size, partial_last=False) + 1
+
+    return Cardinality(*(windows(n) for n in c))
+
+
+def _count_take(limit: int, c: Cardinality) -> Cardinality:
+    limit = max(0, limit)
+    return Cardinality(min(limit, c.min), min(limit, c.max))
+
+
+def _count_concat(*counts: Cardinality) -> Cardinality:
+    return total(counts)
+
+
+def _count_zip(_fn: Any, *counts: Cardinality) -> Cardinality:
+    return Cardinality(min(c.min for c in counts), min(c.max for c in counts))
+
+
+def _count_select(index: Cardinality, *streams: Cardinality) -> Cardinality:
+    return Cardinality(
+        min(index.min, *(c.min for c in streams)), min(index.max, total(streams).max)
+    )
+
+
+@traits(_count_same, reorderable=True)
 def _run_map(fn: Callable[[Any], Any], it: Iterator[Any]) -> Iterator[Any]:
     for item in it:
         yield fn(item)
 
 
+@traits(_count_same, reorderable=True)
 def _run_star_map(fn: Callable[..., Any], it: Iterator[Any]) -> Iterator[Any]:
     for item in it:
         yield fn(*item)
 
 
+@traits(_count_filter, reorderable=True)
 def _run_filter(pred: Callable[[Any], bool], it: Iterator[Any]) -> Iterator[Any]:
     for item in it:
         if pred(item):
             yield item
 
 
+@traits(_count_scan)
 def _run_scan(
     fn: Callable[[Any, Any], Any], init: Any, it: Iterator[Any]
 ) -> Iterator[Any]:
@@ -120,6 +182,7 @@ def _run_scan(
         yield state
 
 
+@traits(_count_flat_map, reorderable=True)
 def _run_flat_map(
     fn: Callable[[Any], Iterable[Any]], it: Iterator[Any]
 ) -> Iterator[Any]:
@@ -127,6 +190,7 @@ def _run_flat_map(
         yield from fn(item)
 
 
+@traits(_count_batch)
 def _run_batch(
     size: int,
     collate: Callable[[list[Any]], Any] | None,
@@ -143,6 +207,7 @@ def _run_batch(
         yield collate(batch) if collate is not None else batch
 
 
+@traits(_count_window)
 def _run_window(
     size: int, stride: int, drop_last: bool, it: Iterator[Any]
 ) -> Iterator[list[Any]]:
@@ -169,20 +234,24 @@ def _run_window(
         yield buf
 
 
+@traits(_count_take)
 def _run_take(n: int, it: Iterator[Any]) -> Iterator[Any]:
     for _, item in zip(range(n), it):
         yield item
 
 
+@traits(_count_concat, reorderable=True)
 def _run_concat(*its: Iterator[Any]) -> Iterator[Any]:
     for it in its:
         yield from it
 
 
+@traits(_count_zip)
 def _run_zip_with(fn: Callable[..., Any], *its: Iterator[Any]) -> Iterator[Any]:
     yield from map(fn, *its)  # builtin map stops at the shortest stream
 
 
+@traits(_count_select)
 def _run_select(idx_it: Iterator[Any], *stream_its: Iterator[Any]) -> Iterator[Any]:
     n = len(stream_its)
     for i in idx_it:
@@ -231,69 +300,9 @@ def _maybe_apply_stream(
     return fn(item) if r < pt else item
 
 
-# --------------------------------------------------------------------------
-# planning & execution
-
-
-class _Ctx:
-    def __init__(
-        self,
-        directives: dict[SourceNode, _Directive],
-        node_ids: dict[Node, int],
-        pool: ThreadPoolExecutor,
-        epoch: int,
-        worker: int,
-        num_workers: int,
-    ) -> None:
-        self.directives = directives
-        self._node_ids = node_ids
-        self.pool = pool
-        self.epoch = epoch
-        self.worker = worker
-        self.num_workers = num_workers
-
-    def rng_for(self, node: Node) -> random.Random:
-        return _derive_rng(node.seed, self.epoch, self.worker, self._node_ids[node])
-
-    def close(self) -> None:
-        self.pool.shutdown(wait=False, cancel_futures=True)
-
-
-@dataclass
-class PlanReport:
-    """Result of the feasibility check (`Pipeline.check()`)."""
-
-    ok: bool
-    lines: list[str] = field(default_factory=list)
-
-    @property
-    def message(self) -> str:
-        return "\n".join(self.lines)
-
-
-def _walk(
-    node: Node,
-    node_ids: dict[Node, int],
-    shuffle_above: ShuffleNode | None,
-    sources: list[tuple[SourceNode, ShuffleNode | None]],
-) -> None:
-    node_ids.setdefault(node, len(node_ids))
-    if isinstance(node, SourceNode):
-        sources.append((node, shuffle_above))
-        return
-    if isinstance(node, ShuffleNode):
-        if node.full and not isinstance(node.children[0], SourceNode):
-            raise InfeasiblePipelineError(
-                "shuffle(full=True) must be applied directly to Dataset.samples() — "
-                "it re-orders raw storage access and cannot sit above other operators"
-            )
-        shuffle_above = node
-    for child in node.children:
-        _walk(child, node_ids, shuffle_above, sources)
-
-
 class Pipeline:
-    """A lazy, re-iterable stream. Each `iter()` is a fresh epoch."""
+    """A lazy, re-iterable stream. Each `iter()` is a fresh epoch; use
+    `iter_epoch` or `run` to say which one."""
 
     def __init__(self, node: Node) -> None:
         self._node = node
@@ -376,10 +385,18 @@ class Pipeline:
     def shuffle(
         self, buffer_size: int = 4096, *, seed: int | None = None, full: bool = False
     ) -> "Pipeline":
-        """Randomize order: shard-order shuffle at the sources below plus a
-        streaming buffer of `buffer_size` samples here. `full=True` asks for
-        a true uniform permutation instead, which requires the dataset to
-        fit in the local cache budget (checked at iteration start)."""
+        """Randomize order: a streaming buffer of `buffer_size` items here,
+        plus a shard-order shuffle of the sources below. The latter reaches a
+        source only through operators that treat items independently (`map`,
+        `filter`, `flat_map`, `concat`, `repeat`, `mix(until="all")`) and not
+        when the source has an order of its own. Above `take`, `batch`,
+        `window`, `scan`, `through`, `zip`, `select` and the like only the
+        buffer is shuffled, so order the source itself:
+        `ds.samples(order="shuffled", seed=...)`.
+
+        `full=True` asks for a true uniform permutation instead, which
+        requires the dataset to fit in the local cache budget (checked at
+        iteration start)."""
         return Pipeline(ShuffleNode(self._node, buffer_size, seed, full))
 
     def batch(
@@ -397,67 +414,23 @@ class Pipeline:
         return self._transform(partial(_run_take, n))
 
     def repeat(self, times: int | None = None) -> "Pipeline":
-        """Loop the upstream `times` times (forever when None)."""
+        """Loop the upstream `times` times (forever when None, but an
+        upstream that yields nothing ends the loop)."""
         return Pipeline(RepeatNode(self._node, times))
 
     # -- planning -------------------------------------------------------------
 
-    def _walk_graph(
-        self,
-    ) -> tuple[dict[Node, int], list[tuple[SourceNode, ShuffleNode | None]]]:
-        """One DAG walk: node ids (for rng derivation) and every source
-        with the shuffle directly above it (for shard-order planning)."""
-        node_ids: dict[Node, int] = {}
-        sources: list[tuple[SourceNode, ShuffleNode | None]] = []
-        _walk(self._node, node_ids, None, sources)
-        return node_ids, sources
-
-    def _plan(
-        self, epoch: int
-    ) -> tuple[dict[SourceNode, _Directive], dict[Node, int], PlanReport]:
-        node_ids, found = self._walk_graph()
-
-        directives: dict[SourceNode, _Directive] = {}
-        for source, shuf in found:
-            if shuf is None:
-                directives[source] = _Directive("sequential", None)
-            else:
-                rng = _derive_rng(shuf.order_seed, epoch, node_ids[source])
-                order = "global" if shuf.full else "shuffled"
-                directives[source] = _Directive(order, rng)
-
-        by_cache: dict[int, tuple[ShardCache, list[str], int]] = {}
-        for source, _ in found:
-            cache = source.dataset.repo.cache
-            m = source.dataset.manifest
-            d = directives[source]
-            if d.order == "global":
-                need = m.total_bytes
-                how = "full local materialization (shuffle(full=True))"
-            else:
-                need = source.prefetch * max((s.size for s in m.shards), default=0)
-                how = f"window of {source.prefetch} shards"
-            _, lines, total = by_cache.setdefault(id(cache), (cache, [], 0))
-            lines.append(f"  {m.name}@{m.version[:12]}: {format_size(need)} ({how})")
-            by_cache[id(cache)] = (cache, lines, total + need)
-
-        report = PlanReport(ok=True)
-        for cache, lines, total in by_cache.values():
-            budget = cache.budget
-            header = f"cache {cache.root}: requires {format_size(total)} resident, budget {format_size(budget)}"
-            report.lines.append(header)
-            report.lines.extend(lines)
-            if budget is not None and total > budget:
-                report.ok = False
-                report.lines.append(
-                    "  → infeasible: raise the cache budget (DLOAD_CACHE_BUDGET), lower "
-                    "prefetch windows, or use a windowed shuffle instead of full=True"
-                )
-        return directives, node_ids, report
-
     def check(self) -> PlanReport:
         """Dry-run the feasibility check without touching storage."""
-        return self._plan(epoch=self._epochs)[2]
+        return feasibility(bind(self._node), Execution())[0]
+
+    def plan(self, execution: Execution | None = None) -> ExecutionPlan:
+        """What one rank will do in one epoch: disk it must hold, bytes
+        already cached and still to transfer, items to expect, and risks
+        such as idle workers or ranks of unequal length. Looks into the
+        local cache but not at the remote, and reports an infeasible
+        pipeline (`ok=False`) instead of raising."""
+        return make_plan(bind(self._node), execution or Execution())
 
     # -- derivation identity --------------------------------------------------
 
@@ -465,8 +438,8 @@ class Pipeline:
         """The committed datasets this pipeline reads, as `{name: version}` —
         the upstream dependency set that (together with the transform DAG)
         determines a derived dataset's identity."""
-        _, found = self._walk_graph()
-        return {s.dataset.name: s.dataset.version for s, _ in found}
+        sources = bind(self._node).sources
+        return {s.node.dataset.name: s.node.dataset.version for s in sources}
 
     def fingerprint(self, *, tag: object = None) -> str:
         """A stable sha256 identity for the *finite, deterministic* stream this
@@ -498,33 +471,20 @@ class Pipeline:
         if epoch is None:
             epoch = self._epochs
         self._epochs = epoch + 1
-        directives, node_ids, report = self._plan(epoch)
-        if not report.ok:
-            raise InfeasiblePipelineError(
-                "pipeline cannot run on this machine:\n" + report.message
-            )
-        logger.debug(
-            "pipeline plan (epoch %d, worker %d/%d):\n%s",
-            epoch,
-            worker,
-            num_workers,
-            report.message,
+        return start(
+            self._node, Execution(epoch=epoch, num_workers=num_workers, worker=worker)
         )
 
-        window_slots = sum(s.prefetch for s in directives) or 1
-        pool = ThreadPoolExecutor(
-            max_workers=min(max(8, window_slots), _MAX_POOL_WORKERS),
-            thread_name_prefix="dload-prefetch",
-        )
-        ctx = _Ctx(directives, node_ids, pool, epoch, worker, num_workers)
+    def iter_epoch(self, epoch: int) -> Generator[Any, None, None]:
+        """Stream one given epoch. Unlike `iter()`, neither reads nor
+        advances the pipeline's own epoch counter: the same epoch is the same
+        stream, however often the pipeline has been iterated."""
+        return start(self._node, Execution(epoch=epoch))
 
-        def run() -> Generator[Any, None, None]:
-            try:
-                yield from self._node.iterate(ctx)
-            finally:
-                ctx.close()
-
-        return run()
+    def run(self, execution: Execution | None = None) -> Run:
+        """One worker's stream of one epoch, as a cursor that can be saved
+        and restored (see `Run`). Leaves the epoch counter alone."""
+        return Run(self._node, execution or Execution())
 
 
 def mix(
@@ -554,15 +514,15 @@ def from_iterable(
     one epoch.
 
     Contributes nothing to the feasibility check, and is REPLICATED in every
-    DataLoader worker by default — right for side/control streams, wrong for
-    a primary dataset (`shard=True` slices one logical stream across
-    workers instead)."""
+    DataLoader worker of every rank by default — right for side/control
+    streams, wrong for a primary dataset (`shard=True` slices one logical
+    stream across workers instead)."""
     return Pipeline(IterableSourceNode(source, shard))
 
 
 def random_stream(seed: int | None = None) -> Pipeline:
     """An endless Pipeline of uniform floats in [0, 1). Seeded: a pure
-    function of (seed, epoch, worker, position in the DAG). The primitive
+    function of (seed, epoch, lane, position in the DAG). The primitive
     that lets stochastic combinators (`choice`, `.maybe`) be built by
     composition — randomness is just another stream."""
     return Pipeline(RandomNode(seed))

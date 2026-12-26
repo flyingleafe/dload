@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import threading
 import time
@@ -189,8 +190,17 @@ class ShardCache:
         return self._shard_path(digest).exists()
 
     def used_bytes(self) -> int:
-        """Total size of cached shards (scan; cheap at shard granularity)."""
-        return sum(size for _, size, _ in self.entries())
+        """Total payload bytes, including explicitly materialized directories."""
+        return sum(size for _, size, _ in self.entries()) + self.materialized_bytes()
+
+    def materialized_bytes(self) -> int:
+        total = 0
+        for marker in (self.root / "trees").glob("*/size"):
+            try:
+                total += int(marker.read_text())
+            except FileNotFoundError:
+                continue
+        return total
 
     def entries(self) -> list[tuple[str, int, float]]:
         """[(digest, size, mtime)] sorted oldest-first."""
@@ -313,7 +323,11 @@ class ShardCache:
             )
 
         entries = self.entries()
-        used = sum(entry_size for _, entry_size, _ in entries) + self._reserved
+        used = (
+            sum(entry_size for _, entry_size, _ in entries)
+            + self._reserved
+            + self.materialized_bytes()
+        )
         if used + size <= self.budget:
             self._reserved += size
             return
@@ -419,9 +433,18 @@ class ShardCache:
             return self._remove_locked(digest)
 
     def clear(self) -> int:
-        """Remove all unpinned shards; returns bytes freed."""
+        """Remove all unpinned shards and materialized trees; returns bytes freed."""
         freed = 0
         with self._lock:
+            for marker in (self.root / "trees").glob("*/size"):
+                tree = marker.parent
+                lock = _DigestLock(self.root / "locks" / "trees" / tree.name)
+                try:
+                    if lock.acquire_exclusive(0) and marker.exists():
+                        freed += int(marker.read_text())
+                        shutil.rmtree(tree)
+                finally:
+                    lock.close()
             for digest, size, _ in self.entries():
                 if self._pins.get(digest, 0) > 0:
                     continue

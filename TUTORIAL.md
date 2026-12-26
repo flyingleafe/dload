@@ -125,11 +125,12 @@ What happens at `iter(pipe)`, in order:
    sliding-window machinery — invisible from your code.
 
 **Shuffle semantics** (the one operator worth understanding): 
-`.shuffle(buffer_size, seed=…)` does three things — shuffles the shard visit
-order beneath it, shuffles sample order inside each shard, and runs a
-`buffer_size` streaming shuffle at its own position. Bounded memory, near-
-uniform mixing (measured: [BENCHMARKS.md](BENCHMARKS.md) §b03) — this is what
-you want for big datasets. `.shuffle(full=True)` is a *true* uniform
+Directly on a source, `.shuffle(buffer_size, seed=…)` shuffles shards,
+samples inside each shard and a bounded buffer. It does not push ordering
+through a prefix, batch, window, scan or pairing: `.take(10).shuffle(seed=0)`
+permutes the first ten, not ten randomly chosen records. To control the
+storage order explicitly use `ds.samples(order="shuffled", seed=0)` before
+other operators. `.shuffle(full=True)` is a *true* uniform
 permutation; it requires the dataset to fit your cache budget and must sit
 directly on `ds.samples()`. Reproducibility: with a seed, order is a pure
 function of (seed, epoch); every re-iteration advances the epoch.
@@ -237,9 +238,9 @@ for epoch in range(100):
     for batch in loader: ...
 ```
 
-Workers split the epoch's shard order between themselves — exact coverage,
-zero duplicate downloads (`set_epoch` reaches even persistent workers via
-shared memory). Everything crossing into workers (map/collate functions) must
+Workers split the epoch's source order between themselves. `set_epoch`
+reaches even persistent workers via shared memory. Everything crossing into
+workers (map/collate functions) must
 be module-level, not lambdas. Rule of thumb from the benchmarks: extra workers
 pay off when per-sample CPU work is heavy (JPEG decode: +62% even on 2 cores)
 and cost when it's light — measure, don't assume.
@@ -379,3 +380,138 @@ H100 is fed with headroom by two cores; audio feature pipelines need one
 normal 16–32-core loader host for the hardest configs — and loader throughput
 scales horizontally because worker sharding is exact. When in doubt, copy a
 bench script and point it at your own dataset.
+
+## 10. Inspection and views
+
+An experiment's dependency set is `repo.pins()`. `repo.catalog()` follows
+it if a lockfile exists, otherwise lists the latest remote versions.
+`scope="cached"` lists locally known *manifests*, not necessarily fully
+downloaded datasets. Compare `bytes` and `cached_bytes`. A missing manifest
+gets an `error` cell rather than hiding the rest of the inventory. Rendering
+a table does no network I/O. `repo.manifest(name, version, refresh=True)`
+checks the remote again; immutable cached versions can outlive remote deletion.
+
+```python
+import dload
+
+repo = dload.Repository.local("scratch")
+repo.commit("words", [
+    ("one", {"txt": b"robin"}),
+    ("two", {"txt": b"swift"}),
+    ("three", {"txt": b"tern"}),
+])
+ds = repo.dataset("words")
+ds.table(limit=2)
+ds.inspect(0)                   # field sizes, plus shapes and clocks for Frames
+ds[-1]
+ds.by_key("two")
+ds.ref(0).field("txt").read_range(0, 2)
+```
+
+Ordinal access needs the manifest and the relevant pack footer. Exact key
+lookup without an index may read *all* footers to detect duplicate keys.
+Use `ds.ref(i).field(name).open()` as a seekable buffered file. A cold
+interactive read uses HTTP ranges; nearby spans can be coalesced. A ranged
+read cannot verify the whole pack's SHA-256; ordinary cached shard downloads
+do. Third-party remotes without `get_range` fall back to whole shards.
+`repo.read_budget(max_bytes="1MB")` bounds remote object payload in a
+block, `repo.read_budget("unlimited")` measures it, and `repo.offline()`
+prohibits remote operations. Policies reach dload's thread pools but are not
+shared between processes. Local bytes are not capped.
+
+A codec is explicitly registered Python code, never imported from a manifest.
+`decode((key, fields))` and `layout` are sufficient to read. `encode(item)`
+returns field bytes. Optional `describe(ref)` reads lightweight metadata,
+`describe_item(key, item)` does the same before storage and `preview(ref,
+**options)` makes excerpts. `repo.commit(name, keyed_items, codec=codec,
+index=True)` builds a local index during ingest when `describe_item` is
+available. Use `ds.raw[i]` or `ds.samples()` to bypass decoding.
+
+```python
+ds.build_index()
+ds.build_index(name="notes", extractor=lambda ref: {"group": ref.position % 2})
+annotated = ds.with_index("notes")
+short = annotated.where(dload.col("size") < 5)
+texts = annotated.where(dload.col("fields").contains("txt"))
+short.table(columns=["key", "position", "group"])
+train, valid = annotated.split(valid=0.5, group_by="group", seed=3)
+```
+
+A bounded `table()` without an index describes the first 32 records by
+default. Complete queries (`where`, `describe`, `count_by`, `split` by
+group and `table(limit=None)`) need complete metadata. `ds.schema`
+separates declared schema from observed field counts; `ds.summary()` also
+reports cold shard bytes. `ds.build_index(max_shards=2)` adds up to two
+more shards per call. Extractors run concurrently on cold shards and must
+be thread-safe. Pass `refresh=True` to rebuild locally. Bump the integer
+index version when an extractor changes. Publish with
+`ds.publish_index("notes", version=1)` and attach on another machine with
+`ds.with_index("notes", version=1)`. Published rows belong to one exact
+snapshot. Attached columns overlay the default index in attachment order.
+A published default is opt-in: `ds.index(remote=True)`.
+
+Slices, lists of positions, `select(keys=...)`, `select_shards(slice(...))`,
+`where`, `sample(n, seed=...)` and `project("txt")` are views, not commits.
+A projection yields raw fields; a partial item need not satisfy its codec.
+`ref.position` is always the original ordinal. Use `view.stream()` to train,
+or `repo.derive("subset", view.samples())` to publish a new snapshot.
+
+For CLI-style raw files, `ds.export_directory(path)` writes a new tree;
+`ds.materialize()` keeps a reusable budgeted copy until `cache.clear()`.
+`repo.resolve_uri("dload:words@<version-prefix>/one.txt")` resolves paths
+inside such trees. Extensionless fields use `data`. Sample directories
+can declare a `fields` filename mapping and `meta_sample` in manifest metadata.
+Materializations are read-only by convention, not edit workspaces.
+
+## 11. Explicit execution and recipes
+
+`pipe.iter_epoch(0)` doesn't advance the implicit epoch. Derivations always
+use epoch zero. Use `@dload.transform(version=2)` on a module-level callable
+or bump `tag` when its implementation changes. For external dependencies:
+
+```python
+def transform_words(source, prefix):
+    for key, fields in source.samples():
+        yield key, {"txt": prefix.encode() + fields["txt"]}
+
+recipe = dload.Recipe(
+    build=transform_words, version=1, inputs={"source": ds},
+    parameters={"prefix": "bird: "}, dependencies={"taxonomy": "2026-01"},
+)
+out = repo.derive("prefixed", recipe)
+repo.derivation("prefixed", recipe.fingerprint())
+```
+
+`build` receives named input datasets and parameters. `dependencies` records
+external identities, not function arguments. An output `codec=` on `Recipe`
+allows keyed decoded items. `repo.adopt(name, fingerprint, version)` explicitly
+attests equivalence to a historical version without recomputing; a different
+existing target needs `replace=True`. Never infer equivalence from a name alone.
+
+```python
+execution = dload.Execution(epoch=4, rank=0, world_size=1)
+pipe = ds.samples(order="shuffled", seed=3)
+plan = pipe.plan(execution)
+print(plan.message, plan.rank_cardinality, plan.risks)
+cursor = pipe.run(execution)
+first = next(cursor)
+state = cursor.state_dict()
+cursor.close()
+restored = pipe.run(execution)
+restored.load_state_dict(state)
+remaining = list(restored)
+```
+
+`num_workers` and `worker` describe a single rank's worker pool. Fixed
+`lanes` per rank must be divisible by `num_workers`. Each lane independently
+runs operators such as `take`, `batch` and `zip`; a replicated side stream
+starts at zero in each lane. `steps` requests an exact number of pipeline
+outputs per rank, truncating or repeating lanes; empty lanes with a positive
+quota cannot satisfy it. Without `steps`, unequal shard lengths can mean
+unequal rank lengths. Check `plan.risks` before distributed training.
+
+Checkpoints replay the deterministic prefix, so resume time grows with the
+position. Save one cursor state per worker and restore the same topology.
+They do not serialize arbitrary Python generator state, global randomness,
+one-shot iterators or outstanding PyTorch prefetch queues. Use deterministic
+factories and checkpoint at the point of consumption.

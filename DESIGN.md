@@ -25,6 +25,7 @@ sliding-window LRU).
 datasets/<name>/manifests/<version>.json    # immutable
 datasets/<name>/refs/latest                 # text file: current version id
 datasets/<name>/derived/<fingerprint>       # text file: version id (derived datasets)
+indexes/<name>/<version>/<index>/v<N>.jsonl.gz  # optional metadata, not part of snapshot
 shards/<aa>/<digest>                        # content-addressed, shared
 ```
 
@@ -34,6 +35,10 @@ shards/<aa>/<digest>                        # content-addressed, shared
 <cache_dir>/shards/<aa>/<digest>            # mirrors bucket, LRU-evicted
 <cache_dir>/locks/<aa>/<digest>.lock        # advisory flock: single-flight + pins
 <cache_dir>/tmp/<uuid>.tmp                  # in-flight download, atomic-renamed
+<cache_dir>/manifests/<name>/<version>.json # verified manifests
+<cache_dir>/pack-index/<aa>/<digest>        # checksummed footer cache
+<cache_dir>/indexes/<version>/<index>/      # local SQLite metadata
+<cache_dir>/trees/<identity>/data/          # explicit materializations
 ```
 
 Config resolution (first hit wins): env vars (`DLOAD_*`) → `dload.toml` in
@@ -43,17 +48,39 @@ cwd or ancestors → `~/.config/dload/config.toml` → defaults. Cache budget:
 `dload.lock` (TOML, committed to the experiment repo) pins dataset name →
 version id; `Repository.dataset(name)` resolves through it when present.
 
+## Inspection and compatibility
+
+`Dataset` keeps its resolved manifest. A `DatasetView` identifies original
+ordinals and optional projected fields and annotations; it never claims a
+new committed version. Physical indexes map ordinals and keys to field
+spans. A codec can interpret descriptors and lightweight headers, or return
+a bounded excerpt. Inspection first pins a cached pack, otherwise it reads
+the requested ranges. Unlike a whole-pack fetch, a sparse read cannot verify
+the entire shard digest. Semantic indexes are independent, versioned,
+optional JSON-lines archives, rebuilt into a local SQLite database after
+validation. They are never required to stream. `cache.clear()` clears
+materialized trees and unpinned shards, not metadata caches. Only payloads
+and materialized trees count towards the shard budget.
+
+Existing `DLOADPK1` files, manifest format 1, lockfiles, raw streams and
+unaffected version-1 derivation identities remain readable as-is. Old
+datasets can be indexed from footers and codec descriptors without publishing
+new payloads. The default decoder is raw; only explicitly trusted codecs are
+registered. Changed ordering semantics, shared stochastic graphs, view
+selections and declared transform revisions enter the fingerprint. Resolve
+an old snapshot directly or use `adopt` only after checking equivalence.
+
 ## Streaming pipeline
 
 `Dataset.samples()` returns a `Pipeline`; operators (`map`, `filter`,
 `shuffle`, `batch`, `take`, `repeat`, and top-level `mix`/`concat`) build a
 lazy DAG. `iter(pipeline)`:
 
-1. **Plan** — walk the DAG, find dataset sources, fix a shard visit order
-   (shuffled per-epoch when a `shuffle` op sits above the source).
-2. **Feasibility check** — required resident set = Σ over sources of
-   `prefetch_window × max_shard_size` (or the whole dataset for
-   `shuffle(full=True)` global random access). If it exceeds the cache
+1. **Plan** — bind explicit source orders and buffered shuffles. A shuffle
+   cannot reorder the input of a prefix, window, scan, batch or pairing.
+2. **Feasibility check** — sum the rank's concurrent lane windows per
+   cache, capped by each source's physical bytes (or the whole selection
+   for `shuffle(full=True)` global random access). If it exceeds the cache
    budget → `InfeasiblePipelineError` at iteration start, not 3 hours in.
 3. **Execute** — a background prefetcher downloads shards ahead of the
    consumer (window per source), pinning them in the cache; consumed shards
@@ -88,11 +115,12 @@ time later — gets the snapshot instead of recomputing it.
 Identity is structural, not textual. `Pipeline.fingerprint()` sha256-hashes
 a canonical JSON encoding of the source datasets' resolved versions, the
 transform DAG shape, each transform function's module + qualname (never
-its source), and every explicit parameter including seeds. Two pipelines
-that would produce byte-identical output in byte-identical order — and
-only those — hash the same. `derive` looks up
+its source), and every explicit parameter including seeds. This is a cache
+key, not a proof of Python function purity. Materialization uses epoch zero.
+`Recipe` also records named inputs, parameters and external dependencies.
+`derive` looks up
 `datasets/<name>/derived/<fingerprint>`: present → return that version's
-`Dataset` untouched, no I/O beyond the ref read; absent → run the pipeline
+`Dataset` after verifying its manifest; absent → run the pipeline
 once, `commit` its samples as a new version of `name`, and publish the ref
 pointing at it.
 
@@ -104,11 +132,11 @@ transform (no cross-process identity). Reject first, don't memoize a lie.
 A `tag` parameter is mixed into the hash verbatim, for the one case
 structure can't see: an implementation change behind an unrenamed function.
 
-Concurrency needs no coordination because everything downstream of the
-fingerprint is already content-addressed: two machines racing to compute
-the same derivation produce byte-identical shards (dedup for free) and
-each tries to publish the same ref; the loser detects the winner's version
-already there and adopts it instead of overwriting.
+On LocalRemote and S3, competing writers create the derivation ref
+conditionally and adopt the winning version. This avoids divergent refs,
+not duplicate work; a race can leave another historical manifest. Custom
+backends without conditional writes require external writer coordination.
+Never race destructive maintenance against publication.
 
 A derived dataset is not a separate concept from a committed one — it's a
 normal manifest/version/shard set with one extra pointer (the derivation
@@ -129,7 +157,12 @@ path all apply unmodified.
 | `cache.py`    | `ShardCache`: content-addressed store, pins, LRU eviction |
 | `repo.py`     | `Repository`: commit/list/resolve datasets, lock file; `Dataset` handle |
 | `nodes.py`    | node DAG classes: sources, shuffle, mix, `TransformNode` substrate |
-| `pipeline.py` | `Pipeline` combinator API, planner, feasibility check, prefetching executor |
+| `access.py`, `indexes.py` | sparse physical access and semantic index lifecycle |
+| `dataset.py`, `catalog.py`, `files.py` | snapshots, views, tables, file trees |
+| `pipeline.py` | `Pipeline` combinator API |
+| `planning.py`, `execution.py` | feasibility, source ordering, topology, replay |
+| `recipe.py` | explicit recipe dependencies and transform versions |
+| `io_policy.py` | offline reads, network budgets and counters |
 | `fingerprint.py` | derived-stream identity (fingerprint machinery) |
 | `torch.py`    | optional `IterableDataset` adapter with worker sharding |
 | `cli.py`      | `dload` CLI (click) |

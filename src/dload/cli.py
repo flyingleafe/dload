@@ -12,7 +12,7 @@ from .cache import ShardCache
 from .config import Config, _xdg_config_home, format_size, parse_size, write_config_file
 from .errors import DloadError, NotFoundError
 from .pack import Sample
-from .repo import DEFAULT_SHARD_SIZE, Repository, _ref_key
+from .repo import DEFAULT_SHARD_SIZE, Repository
 
 
 def _open_repo() -> Repository:
@@ -152,25 +152,23 @@ def status():
 def ls():
     """List datasets in the remote."""
     repo = _open_repo()
-    names = repo.list_datasets()
-    if not names:
+    catalog = repo.catalog("remote")
+    if not catalog:
         click.echo("no datasets")
         return
     rows = []
-    for name in names:
-        try:
-            ref = repo.remote.get_bytes(_ref_key(name)).decode().strip()
-        except NotFoundError:
+    for row in catalog:
+        if "error" in row:
+            click.echo(f"{row['name']}: {row['error']}", err=True)
             continue
-        latest = repo.manifest(name, ref)
         rows.append(
             (
-                name,
-                latest.version[:12],
-                latest.num_samples,
-                len(latest.shards),
-                format_size(latest.total_bytes),
-                latest.created,
+                row["name"],
+                row["version"][:12],
+                row["samples"],
+                row["shards"],
+                row["size"],
+                row["created"],
             )
         )
     _print_table(["NAME", "VERSION", "SAMPLES", "SHARDS", "SIZE", "CREATED"], rows)
@@ -193,10 +191,10 @@ def info(name, version_prefix):
     click.echo(f"recipe: {'yes' if manifest.recipe else 'no'}")
 
     try:
-        latest = repo.remote.get_bytes(_ref_key(name)).decode().strip()
+        latest = repo.latest(name)
     except NotFoundError:
         latest = None
-    pinned = repo._read_lock().get(name)
+    pinned = repo.pins().get(name)
 
     click.echo("versions:")
     for m in repo.versions(name):

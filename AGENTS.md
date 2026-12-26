@@ -31,7 +31,10 @@ fails if any of them do.
 | `src/dload/cache.py` | content-addressed cache: mtime-LRU, budget, pins + cross-process `flock` single-flight |
 | `src/dload/repo.py` | `Repository` (commit/resolve/pin/gc), `Dataset` handle |
 | `src/dload/nodes.py` | node DAG classes (sources, shuffle, mix, `TransformNode` substrate) |
-| `src/dload/pipeline.py` | `Pipeline` combinator API, planner + feasibility check, prefetching executor |
+| `src/dload/dataset.py`, `catalog.py` | snapshots, views, metadata tables |
+| `src/dload/access.py`, `indexes.py` | physical range reads and semantic indexes |
+| `src/dload/pipeline.py` | `Pipeline` combinator API |
+| `src/dload/planning.py`, `execution.py` | topology, feasibility, lane execution and replay |
 | `src/dload/fingerprint.py` | derive fingerprint machinery (pipeline stream identity) |
 | `src/dload/torch.py` | `PipelineDataset` adapter (imports torch; rest of lib is torch-free) |
 | `src/dload/cli.py` | click CLI |
@@ -157,5 +160,5 @@ use `.through(fn)` for a one-off stage. Reach for a `Node` subclass only
 when the operator must be planner-aware (shard order/feasibility) or must
 re-open child streams (`RepeatNode`-like); then implement `iterate(ctx)` as
 a generator (must be a generator, not a raw iterator — `.close()`
-propagation depends on it) and teach `_walk`/`_plan` about it only if it
+propagation depends on it) and teach `planning.bind` about it only if it
 affects shard order or feasibility.

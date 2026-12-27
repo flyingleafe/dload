@@ -194,6 +194,8 @@ def _node_params(node: Node, strict: bool) -> dict[str, object]:
             params["selection"] = ds._selection_id
         if ds._projection is not None:
             params["projection"] = list(ds._projection)
+        if node.fill_empty_lanes:
+            params["fill_empty_lanes"] = True
         if node.order != "sequential":
             params["order"] = node.order
             params["seed"] = _seed_of(node, f"samples(order={node.order!r})", strict)

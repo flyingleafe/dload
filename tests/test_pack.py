@@ -5,7 +5,30 @@ import msgpack
 import pytest
 
 from dload.errors import PackFormatError
-from dload.pack import MAGIC, PackReader, PackWriter
+from dload.pack import MAGIC, PackReader, PackWriter, read_index
+
+
+def test_read_index_with_custom_range_reader(tmp_path):
+    p = tmp_path / "pack"
+    writer = PackWriter(p)
+    writer.add("clip", {"wav": bytes(5000)})
+    writer.finish()
+    data = p.read_bytes()
+    reads = []
+
+    def read(offset, length):
+        reads.append((offset, length))
+        return data[offset : offset + length]
+
+    index = read_index(read, len(data))
+    assert index.keys == ["clip"]
+    assert index.samples == [{"wav": [0, 5000]}]
+    assert reads == [(len(data) - 16, 16), (5000, len(data) - 5016)]
+    reads.clear()
+    assert read_index(read, len(data), tail_bytes=128).keys == ["clip"]
+    assert len(reads) == 1
+    with pytest.raises(PackFormatError, match="short read"):
+        read_index(lambda off, n: read(off, n - 1), len(data))
 
 
 def test_round_trip_basic(tmp_path):

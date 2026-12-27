@@ -64,6 +64,32 @@ def rewrite_archive(repo, key, edit):
 # -- building ---------------------------------------------------------------
 
 
+def test_ensure_index_bounds_continues_then_uses_published_snapshot(tmp_path, repo, ds):
+    ds.build_index()
+    ds.publish_index()
+    reader = cold(tmp_path, repo)
+    first = reader.ensure_index(max_shards=1)
+    assert not first.complete and first.count == 3
+    assert reader.ensure_index(max_shards=1).identity == first.identity
+    assert reader.ensure_index(max_shards=2).count == 6
+    with pytest.raises(ValueError):
+        reader.ensure_index(max_shards=0)
+    remote = local_remote(repo)
+    assert remote.op_counts.get("get_to_file", 0) == 0
+    complete = reader.ensure_index()
+    assert complete.complete and remote.op_counts["get_to_file"] == 1
+    with reader.repo.offline():
+        assert reader.ensure_index().identity == complete.identity
+        assert reader.where(key="s00002").table()["key"] == ["s00002"]
+
+
+def test_ensure_index_offline_and_unpublished(ds):
+    with ds.repo.offline():
+        assert ds.ensure_index().complete
+    other = ds.ensure_index(name="extra", extractor=position_row)
+    assert other.row(4)["position"] == 4
+
+
 def test_default_index_describes_every_sample_in_order(ds):
     index = build_index(ds)
     rows = list(index.rows())

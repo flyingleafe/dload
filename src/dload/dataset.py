@@ -18,6 +18,7 @@ from .catalog import Row, Table, matches
 from .codecs import Codec, decode
 from .config import format_size
 from .errors import DloadError
+from .io_policy import is_offline
 from .manifest import Manifest, ShardInfo
 from .pack import Sample
 
@@ -118,18 +119,32 @@ class Dataset(Generic[T]):
         return tuple((s, None) for s in self.shards)
 
     def samples(
-        self, *, prefetch: int = 3, order: str = "sequential", seed: int | None = None
+        self,
+        *,
+        prefetch: int = 3,
+        order: str = "sequential",
+        seed: int | None = None,
+        fill_empty_lanes: bool = False,
     ) -> Pipeline:
-        """Raw (key, fields) samples; the window includes the current shard."""
+        """Raw samples. For repeated side pools, fill_empty_lanes splits small
+        pools by sample, duplicating samples only if there are too few. Not
+        for exact-coverage evaluation. Global order always stripes exactly."""
         from .nodes import SourceNode
         from .pipeline import Pipeline
 
-        return Pipeline(SourceNode(self, prefetch=prefetch, order=order, seed=seed))
+        return Pipeline(SourceNode(self, prefetch, order, seed, fill_empty_lanes))
 
     def stream(
-        self, *, prefetch: int = 3, order: str = "sequential", seed: int | None = None
+        self,
+        *,
+        prefetch: int = 3,
+        order: str = "sequential",
+        seed: int | None = None,
+        fill_empty_lanes: bool = False,
     ) -> Pipeline:
-        pipe = self.samples(prefetch=prefetch, order=order, seed=seed)
+        pipe = self.samples(
+            prefetch=prefetch, order=order, seed=seed, fill_empty_lanes=fill_empty_lanes
+        )
         codec = self.codec
         return pipe if codec is None else pipe.map(partial(decode, codec))
 
@@ -278,6 +293,49 @@ class Dataset(Generic[T]):
 
     def sample(self, n: int, *, seed: int | None = None) -> DatasetView[T]:
         return DatasetView(self, tuple(random.Random(seed).sample(self._positions, n)))
+
+    def filter_refs(self, predicate: Callable[[SampleRef], bool]) -> DatasetView[T]:
+        """Select in view order using pack metadata, without reading any fields
+        unless the predicate requests them. Retains repeated ordinals."""
+        return DatasetView(
+            self, tuple(ref.position for ref in self.refs() if predicate(ref))
+        )
+
+    def ensure_index(
+        self,
+        *,
+        max_shards: int | None = None,
+        name: str = "default",
+        version: int = 1,
+        extractor: Callable[[SampleRef], Row] | None = None,
+    ) -> Index:
+        """Resolve a snapshot index locally, then remotely, then by extraction.
+
+        max_shards is an absolute prefix, not a number of additional shards.
+        A bounded call never fetches a potentially much larger published index.
+        An existing longer local index is returned intact.
+        """
+        if max_shards is not None and max_shards < 1:
+            raise ValueError("max_shards must be positive")
+        base = self._base
+        target = len(base.shards)
+        if max_shards is not None:
+            target = min(target, max_shards)
+        idx = base.index(name, version=version)
+        if idx is not None and idx.shards >= target:
+            return idx
+        if max_shards is None and not is_offline():
+            idx = base.index(name, version=version, remote=True)
+            if idx is not None and idx.complete:
+                return idx
+        return base.build_index(
+            name=name,
+            extractor=extractor,
+            version=version,
+            max_shards=None
+            if max_shards is None
+            else max(1, target - (idx.shards if idx else 0)),
+        )
 
     def build_index(
         self,

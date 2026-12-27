@@ -101,8 +101,7 @@ from dload.integrations.tdseries import FrameCodec
 
 repo.register(FrameCodec())
 ds = repo.dataset("recordings")
-ds.index(remote=True)                # try a published metadata index
-ds.build_index()                      # finish it locally if missing
+ds.ensure_index()                     # local → published → build missing metadata
 flights = ds.where(col("duration_s") > 30, split="flight")
 flights.table()
 with repo.read_budget("10MB") as io:
@@ -112,7 +111,8 @@ pipe = flights.stream(order="shuffled", seed=0)  # decoded Frames
 ```
 
 Indexing is explicit: a cold build may read every pack footer and many
-descriptors. `max_shards=1` bounds each build call. `ds.publish_index()`
+descriptors. `ds.ensure_index(max_shards=1)` indexes only the first shard,
+without fetching a full published index. `ds.publish_index()`
 shares the complete index without rewriting the snapshot. A view keeps
 its parent's version, ordering and duplicates. `ds.samples()` always
 streams raw bytes, even when `ds[0]` is decoded. See the

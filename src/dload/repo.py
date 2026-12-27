@@ -47,7 +47,7 @@ _FULL_DIGEST_LEN = 64
 Progress = Callable[[str], None]
 
 
-def _shard_key(digest: str) -> str:
+def shard_key(digest: str) -> str:
     return f"shards/{digest[:2]}/{digest}"
 
 
@@ -305,7 +305,7 @@ class Repository:
             assert writer is not None and writer_path is not None
             digest, size, count = writer.finish()
             info = ShardInfo(digest=digest, size=size, num_samples=count)
-            key = _shard_key(digest)
+            key = shard_key(digest)
             if self.remote.exists(key):
                 say(
                     f"shard {len(shard_infos)}: {format_size(size)}, {count} samples — already in remote"
@@ -579,7 +579,7 @@ class Repository:
 
     def open_shard(self, shard: ShardInfo) -> PinnedShard:
         """Pinned local handle; downloads from the remote when not cached."""
-        key = _shard_key(shard.digest)
+        key = shard_key(shard.digest)
         return self.cache.ensure(
             shard.digest, shard.size, lambda dest: self.remote.get_to_file(key, dest)
         )

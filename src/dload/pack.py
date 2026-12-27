@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -132,6 +132,34 @@ class PackIndex:
                 return found
             found.append(position)
             start = position + 1
+
+
+def read_tail(
+    read_at: Callable[[int, int], bytes], size: int, *, tail_bytes: int = FOOTER_SIZE
+) -> bytes:
+    """Read exactly the encoded index and footer via (offset, length) reads."""
+    if tail_bytes < FOOTER_SIZE or size < 0:
+        raise ValueError("invalid pack size or tail smaller than footer")
+    n = min(size, tail_bytes)
+    tail = read_at(size - n, n)
+    if len(tail) != n:
+        raise PackFormatError("short read of pack footer")
+    start = index_offset(tail, size)
+    missing = size - n - start
+    if missing <= 0:
+        return tail[-missing:]
+    prefix = read_at(start, missing)
+    if len(prefix) != missing:
+        raise PackFormatError("short read of pack index")
+    return prefix + tail
+
+
+def read_index(
+    read_at: Callable[[int, int], bytes], size: int, *, tail_bytes: int = FOOTER_SIZE
+) -> PackIndex:
+    """Decode a pack over a caller-owned range reader, without populating caches."""
+    tail = read_tail(read_at, size, tail_bytes=tail_bytes)
+    return PackIndex.decode(memoryview(tail)[:-FOOTER_SIZE], size - len(tail))
 
 
 class PackWriter:

@@ -448,7 +448,18 @@ index version when an extractor changes. Publish with
 `ds.publish_index("notes", version=1)` and attach on another machine with
 `ds.with_index("notes", version=1)`. Published rows belong to one exact
 snapshot. Attached columns overlay the default index in attachment order.
-A published default is opt-in: `ds.index(remote=True)`.
+Use `ds.ensure_index()` to reuse local or published metadata before building.
+`ensure_index(max_shards=n)` ensures coverage of the first n shards, never
+downloads a remote index, and returns any longer existing local index intact.
+To select by key or field presence without a semantic index, use
+`ds.filter_refs(lambda r: "audio" in r.fields)`. For *tdframe-v1*,
+`FrameCodec.read_series(ref, "telemetry/battery")` reads one complete track
+with its native indexes; `codec.decode_fields(fields)` restores unkeyed data
+without synthesizing `meta.recording_id`.
+
+A read-only browser can use `dload.shard_key(digest)` and
+`dload.pack.read_index(read_at, size)` with its own exact `(offset, length)`
+byte reader. This path has no implicit download, prefetch or local cache.
 
 Slices, lists of positions, `select(keys=...)`, `select_shards(slice(...))`,
 `where`, `sample(n, seed=...)` and `project("txt")` are views, not commits.
@@ -507,7 +518,11 @@ remaining = list(restored)
 runs operators such as `take`, `batch` and `zip`; a replicated side stream
 starts at zero in each lane. `steps` requests an exact number of pipeline
 outputs per rank, truncating or repeating lanes; empty lanes with a positive
-quota cannot satisfy it. Without `steps`, unequal shard lengths can mean
+quota cannot satisfy it. For an infinite auxiliary pool with fewer shards
+than lanes, `ds.samples(fill_empty_lanes=True).repeat()` splits shards into
+smaller pieces before shuffling. If there are fewer samples than lanes,
+samples repeat across lanes. This is opt-in and does not affect global shuffle
+or turn an empty dataset into an infinite stream. Without `steps`, unequal shard lengths can mean
 unequal rank lengths. Check `plan.risks` before distributed training.
 
 Checkpoints replay the deterministic prefix, so resume time grows with the

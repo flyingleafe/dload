@@ -238,6 +238,26 @@ def test_execution_rejects_impossible_topologies(bad):
 # -- empty streams ---------------------------------------------------------------
 
 
+def test_small_pool_splits_then_reuses_only_if_needed(tmp_path):
+    ds, expected = dataset(tmp_path, num_shards=1, per_shard=7)
+    source = ds.samples(fill_empty_lanes=True).shuffle(4, seed=2).map(key)
+    for n in (1, 4, 7, 10):
+        lanes = lanes_of(source, num_workers=n)
+        assert all(lanes)
+        assert set(flat(lanes)) == set(expected)
+        assert len(flat(lanes)) == max(n, len(expected))
+        for w, items in enumerate(lanes):
+            plan = source.plan(Execution(num_workers=n, worker=w))
+            assert plan.cardinality.min == plan.cardinality.max == len(items)
+            assert any("repeats samples" in r for r in plan.risks) == (n > 7)
+    view = ds[[1, 4]].stream(fill_empty_lanes=True).repeat().take(3).map(key)
+    assert lanes_of(view, world_size=2, num_workers=2) == [
+        [expected[i]] * 3 for i in (1, 1, 4, 4)
+    ]
+    assert not list(ds[:0].samples(fill_empty_lanes=True).repeat())
+    assert len(flat(lanes_of(ds.samples(), num_workers=10))) == 7
+
+
 def test_endless_repeat_of_nothing_ends(tmp_path):
     ds, _ = dataset(tmp_path, num_shards=2)
     assert list(from_iterable([]).repeat()) == []

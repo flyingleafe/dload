@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from .errors import PackFormatError
 from .io_policy import charge, propagate
-from .pack import FOOTER_SIZE, PackIndex, PackReader, Sample, index_offset
+from .pack import FOOTER_SIZE, PackIndex, PackReader, Sample, read_tail
 from .remote import _atomic_write
 
 if TYPE_CHECKING:
@@ -70,10 +70,10 @@ def _pin_local(repo: "Repository", shard: "ShardInfo") -> "PinnedShard | None":
 def _get_range(
     repo: "Repository", shard: "ShardInfo", offset: int, length: int
 ) -> bytes:
-    from .repo import _shard_key
+    from .repo import shard_key
 
     remote: Any = repo.remote  # get_range is optional on the Remote protocol
-    return remote.get_range(_shard_key(shard.digest), offset, length, size=shard.size)
+    return remote.get_range(shard_key(shard.digest), offset, length, size=shard.size)
 
 
 def _coalesce(spans: Sequence[Sequence[int]]) -> list[tuple[int, int, list[int]]]:
@@ -202,12 +202,11 @@ def _fetch_tail(repo: "Repository", shard: "ShardInfo") -> bytes:
     index size is large enough, two otherwise."""
     size = shard.size
     guess = min(size, max(_MIN_TAIL, min(128 * shard.num_samples, size // 8)))
-    tail = _get_range(repo, shard, size - guess, guess)
-    start = index_offset(tail, size)
-    missing = size - guess - start
-    if missing > 0:
-        return _get_range(repo, shard, start, missing) + tail
-    return tail[-missing:]
+    return read_tail(
+        lambda offset, n: _get_range(repo, shard, offset, n),
+        size,
+        tail_bytes=max(FOOTER_SIZE, guess),
+    )
 
 
 # Keyed by the ShardCache rather than stored on it, so pickled repositories

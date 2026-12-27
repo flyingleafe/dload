@@ -173,6 +173,27 @@ def assert_same(a: Any, b: Any) -> None:
         assert a == b
 
 
+def test_sparse_series_preserves_clocks_without_reading_sibling_payloads(tmp_path):
+    frame = rich_frame().with_entry("large", td.wrap(np.zeros(200_000), dims=(None,)))
+    repo = Repository.local(tmp_path)
+    repo.commit("sensor", [("one", frame)], codec=CODEC)
+    repo.cache.clear()
+    ref = repo.dataset("sensor").ref(0)
+    with repo.read_budget("32KB"):
+        for name, original in [
+            ("telemetry/battery", frame["telemetry"]["battery"]),
+            ("vad", frame["vad"]),
+            ("rps", frame["rps"]),
+            ("mic_pos", frame["mic_pos"]),
+        ]:
+            assert_same(CODEC.read_series(ref, name), original)
+        with pytest.raises(KeyError):
+            CODEC.read_series(ref, "missing")
+    assert not repo.cache.used_bytes()
+    unkeyed = td.Frame({"value": 3})
+    assert_same(CODEC.decode_fields(CODEC.encode(unkeyed)), unkeyed)
+
+
 def test_round_trip_is_exact_including_a_mid_sample_cut():
     frame = rich_frame()
     assert_same(CODEC.decode(("k", CODEC.encode(frame))), frame)

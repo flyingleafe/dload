@@ -257,7 +257,7 @@ def feasibility(
     unseeded = []
     for source in graph.sources:
         ds = source.node.dataset
-        units = source.node.units(source.order)
+        units = source.node.units(source.order, execution.num_lanes)
         need, how = _resident(source, units, execution)
         footprints.append((units, need))
         cache, lines, needed = by_cache.setdefault(
@@ -525,6 +525,12 @@ def _risks(
         units = counts.sources[source.node].units
         is_global = source.order == "global"
         pieces = counts.sources[source.node].total if is_global else len(units)
+        if (
+            not is_global
+            and source.node.fill_empty_lanes
+            and 0 < len(source.node.dataset) < n
+        ):
+            risks.append(f"{name}: filling {n} lanes repeats samples from this pool")
         if pieces < n:
             what = "samples" if is_global else "shards"
             risks.append(

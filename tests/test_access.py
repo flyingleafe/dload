@@ -58,6 +58,17 @@ def shard_path(repo, shard):
 # -- locating samples ----------------------------------------------------------
 
 
+def test_filter_refs_keeps_view_order_and_repeats_without_payload(tmp_path):
+    repo, ds = commit(tmp_path, speech_samples(6))
+    with repo.read_budget("16KB"):
+        chosen = ds[[4, 1, 0, 4]].filter_refs(
+            lambda ref: ref.position % 2 == 0 and "audio" in ref.fields
+        )
+        assert [r.position for r in chosen.refs()] == [4, 0, 4]
+    assert not repo.cache.used_bytes()
+    assert [key for key, _ in chosen] == ["utt004", "utt000", "utt004"]
+
+
 def test_refs_describe_and_read_every_sample(tmp_path):
     samples = speech_samples(8)
     _, ds = commit(tmp_path, samples)

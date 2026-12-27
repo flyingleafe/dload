@@ -70,7 +70,7 @@ class FrameCodec:
         key, fields = sample
         if _HEADER not in fields:
             raise _not_a_frame(key, fields)
-        frame = _decode_frame(_frame_desc(json_from(fields[_HEADER])), "", fields)
+        frame = self.decode_fields(fields)
         meta = frame["meta"] if "meta" in frame else {}
         if isinstance(meta, Mapping):
             meta = td.Frame(meta)
@@ -79,6 +79,18 @@ class FrameCodec:
         ):
             frame = frame.with_entry("meta", meta.with_entry("recording_id", key))
         return frame
+
+    def decode_fields(self, fields: Mapping[str, bytes]) -> td.Frame:
+        """Restore exactly the stored entries, without adding a sample key."""
+        return _decode_frame(_frame_desc(json_from(fields[_HEADER])), "", fields)
+
+    def read_series(self, ref: SampleRef, name: str) -> td.Series:
+        """One whole series, including its native indexes. Nested paths use `/`."""
+        entry = _series(_read_header(ref))[name]
+        _, fields = ref.read(
+            [field for field in ref.fields if field.partition("#")[0] == name]
+        )
+        return _decode_series(entry, name, fields)
 
     def describe(self, ref: SampleRef) -> dict[str, Any]:
         """A flat, JSON-compatible metadata row, without reading array data.
@@ -397,14 +409,7 @@ def _decode_frame(
         path = f"{prefix}{name}"
         kind = entry["kind"]
         if kind == "series":
-            entries[name] = td.Series(
-                _array(fields, path),
-                tuple(entry["dims"]),
-                {
-                    dim: _decode_index(index, path, dim, fields)
-                    for dim, index in entry["indexes"].items()
-                },
-            )
+            entries[name] = _decode_series(entry, path, fields)
         elif kind == "frame":
             entries[name] = _decode_frame(entry, f"{path}/", fields)
         elif kind == "value":
@@ -418,6 +423,21 @@ def _decode_frame(
     ticks = getattr(td, "ticks", int)
     return td.Frame(
         entries, t_start=ticks(desc["t_start_ticks"]), t_end=ticks(desc["t_end_ticks"])
+    )
+
+
+def _decode_series(
+    entry: Mapping[str, Any], path: str, fields: Mapping[str, bytes]
+) -> td.Series:
+    import tdseries as td
+
+    return td.Series(
+        _array(fields, path),
+        tuple(entry["dims"]),
+        {
+            dim: _decode_index(index, path, dim, fields)
+            for dim, index in entry["indexes"].items()
+        },
     )
 
 

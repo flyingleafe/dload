@@ -136,6 +136,7 @@ class SourceNode(Node):
     """
 
     order = "sequential"  # for pickles that predate the attribute
+    fill_empty_lanes = False
 
     def __init__(
         self,
@@ -143,6 +144,7 @@ class SourceNode(Node):
         prefetch: int = 3,
         order: str = "sequential",
         seed: int | None = None,
+        fill_empty_lanes: bool = False,
     ) -> None:
         if order not in ORDERS:
             raise ValueError(f"order must be one of {ORDERS}, got {order!r}")
@@ -152,11 +154,36 @@ class SourceNode(Node):
         self.prefetch = max(2, prefetch)
         self.order = order
         self.seed = seed
+        self.fill_empty_lanes = fill_empty_lanes
         if order != "sequential" and seed is None:
             self.auto_seed = random.getrandbits(63)
 
-    def units(self, order: str) -> list[Unit]:
-        """What there is to schedule, before any shuffling."""
+    def units(self, order: str, lanes: int = 1) -> list[Unit]:
+        """Split undersharded pools before the common shuffle, never after striping."""
+        units = self._units(order)
+        if not self.fill_empty_lanes or order == "global" or len(units) >= lanes:
+            return units
+        # Keep each piece on one shard. Prefer splitting the largest piece;
+        # only oversample when even a single row per lane is impossible.
+        parts = [
+            (s, range(s.num_samples) if pos is None else pos)
+            for s, pos in units
+            if s.num_samples
+        ]
+        if not parts:
+            return []
+        while len(parts) < lanes:
+            i = max(range(len(parts)), key=lambda j: len(parts[j][1]))
+            shard, rows = parts[i]
+            if len(rows) == 1:
+                n = len(parts)
+                parts.extend(parts[j % n] for j in range(lanes - n))
+                break
+            mid = len(rows) // 2
+            parts[i : i + 1] = [(shard, rows[:mid]), (shard, rows[mid:])]
+        return list(parts)
+
+    def _units(self, order: str) -> list[Unit]:
         groups = list(self.dataset._groups())
         if order == "sequential" or self.dataset is self.dataset._base:
             return groups
@@ -183,7 +210,7 @@ class SourceNode(Node):
     def iterate(self, ctx: "_Ctx") -> Iterator[Sample]:
         d = ctx.directives[self]
         rng = d.next_cycle(ctx.num_lanes)
-        units = self.units(d.order)
+        units = self.units(d.order, ctx.num_lanes)
         if d.order == "global":
             # Lanes split the *sample* permutation, not the shard list —
             # slicing shards first would degrade the promised whole-dataset

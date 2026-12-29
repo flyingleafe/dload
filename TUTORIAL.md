@@ -521,7 +521,8 @@ outputs per rank, truncating or repeating lanes; empty lanes with a positive
 quota cannot satisfy it. For an infinite auxiliary pool with fewer shards
 than lanes, `ds.samples(fill_empty_lanes=True).repeat()` splits shards into
 smaller pieces before shuffling. If there are fewer samples than lanes,
-samples repeat across lanes. This is opt-in and does not affect global shuffle
+samples repeat across lanes. Extra draws rotate across passes and epochs so
+the same rows do not always get duplicated. This is opt-in and does not affect global shuffle
 or turn an empty dataset into an infinite stream. Without `steps`, unequal shard lengths can mean
 unequal rank lengths. Check `plan.risks` before distributed training.
 

@@ -257,7 +257,9 @@ def feasibility(
     unseeded = []
     for source in graph.sources:
         ds = source.node.dataset
-        units = source.node.units(source.order, execution.num_lanes)
+        units = source.node.units(
+            source.order, execution.num_lanes, offset=execution.epoch
+        )
         need, how = _resident(source, units, execution)
         footprints.append((units, need))
         cache, lines, needed = by_cache.setdefault(

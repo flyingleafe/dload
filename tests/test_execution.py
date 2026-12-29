@@ -258,6 +258,26 @@ def test_small_pool_splits_then_reuses_only_if_needed(tmp_path):
     assert len(flat(lanes_of(ds.samples(), num_workers=10))) == 7
 
 
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize(("size", "workers"), [(3, 5), (3, 8), (4, 6)])
+def test_small_pool_rotates_extra_draws(tmp_path, shuffled, size, workers):
+    ds, expected = dataset(tmp_path, num_shards=2, per_shard=size)
+    pool = ds[::2].samples(fill_empty_lanes=True)
+    if shuffled:
+        pool = pool.shuffle(4, seed=123)
+    source = pool.map(key)
+    draws = lanes_of(source.repeat(size), num_workers=workers)
+    assert draws == lanes_of(source.repeat(size), num_workers=workers)
+    counts = Counter()
+    for cycle in zip(*draws, strict=True):
+        counts.update(cycle)
+        assert max(counts.values()) - min(counts.values()) <= 1
+    target = Counter({k: workers for k in expected[::2]})
+    assert counts == target
+    epochs = [flat(lanes_of(source, num_workers=workers, epoch=i)) for i in range(size)]
+    assert Counter(flat(epochs)) == target
+
+
 def test_endless_repeat_of_nothing_ends(tmp_path):
     ds, _ = dataset(tmp_path, num_shards=2)
     assert list(from_iterable([]).repeat()) == []

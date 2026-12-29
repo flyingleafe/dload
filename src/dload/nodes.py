@@ -82,7 +82,7 @@ class _Directive:
         self.order = order
         self._key = (seed, *salt)
         self._rng = None if order == "sequential" else derive_rng(seed, *salt)
-        self._cycle = 0
+        self.cycle = 0
 
     def next_cycle(self, num_lanes: int) -> random.Random | None:
         """The order rng for the next pass over the source (`repeat` makes
@@ -90,7 +90,7 @@ class _Directive:
         each lane has drawn a different amount for its own shards by the end
         of a pass, so later passes restart from a common seed; otherwise the
         lanes would disagree on the shard order and drop or duplicate shards."""
-        cycle, self._cycle = self._cycle, self._cycle + 1
+        cycle, self.cycle = self.cycle, self.cycle + 1
         if cycle and num_lanes > 1 and self.order == "shuffled":
             return derive_rng(*self._key, "cycle", cycle)
         return self._rng
@@ -158,7 +158,7 @@ class SourceNode(Node):
         if order != "sequential" and seed is None:
             self.auto_seed = random.getrandbits(63)
 
-    def units(self, order: str, lanes: int = 1) -> list[Unit]:
+    def units(self, order: str, lanes: int = 1, *, offset: int = 0) -> list[Unit]:
         """Split undersharded pools before the common shuffle, never after striping."""
         units = self._units(order)
         if not self.fill_empty_lanes or order == "global" or len(units) >= lanes:
@@ -177,8 +177,9 @@ class SourceNode(Node):
             shard, rows = parts[i]
             if len(rows) == 1:
                 n = len(parts)
-                parts.extend(parts[j % n] for j in range(lanes - n))
-                break
+                # Deal consecutive rows from a circular pool. Shuffling after
+                # padding alone would always duplicate the same prefix.
+                return [parts[(offset + j) % n] for j in range(lanes)]
             mid = len(rows) // 2
             parts[i : i + 1] = [(shard, rows[:mid]), (shard, rows[mid:])]
         return list(parts)
@@ -209,8 +210,9 @@ class SourceNode(Node):
 
     def iterate(self, ctx: "_Ctx") -> Iterator[Sample]:
         d = ctx.directives[self]
+        offset = ctx.epoch + d.cycle * ctx.num_lanes
         rng = d.next_cycle(ctx.num_lanes)
-        units = self.units(d.order, ctx.num_lanes)
+        units = self.units(d.order, ctx.num_lanes, offset=offset)
         if d.order == "global":
             # Lanes split the *sample* permutation, not the shard list —
             # slicing shards first would degrade the promised whole-dataset

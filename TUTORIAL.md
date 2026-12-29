@@ -526,6 +526,27 @@ the same rows do not always get duplicated. This is opt-in and does not affect g
 or turn an empty dataset into an infinite stream. Without `steps`, unequal shard lengths can mean
 unequal rank lengths. Check `plan.risks` before distributed training.
 
+For a common draw order across workers, partition **samples** instead:
+
+```python
+pipe = ds.samples(partition="sample").shuffle(512, seed=42).repeat()
+```
+
+Each pass has the same order as a standalone `ds.samples().shuffle(512,
+seed=42).iter_epoch(e)`, starting at the execution epoch and advancing by one.
+Set `start_epoch=0` in `samples()` to restart this sequence on every run.
+Workers take every nth position continuously across passes, even if there are
+fewer samples than workers. Put shuffle and repeat directly on the raw source,
+before mapping, decoding or batching. `filter_refs=` in `samples()` evaluates
+a metadata predicate once and drops rejected positions **after** assigning
+lanes, before loading payloads. In contrast, `ds.filter_refs(...).samples(...)`
+shrinks the population before shuffling.
+
+Every worker computes the same reference order but reads only its own samples.
+Ranks can touch the same shards; the plan budgets all eligible shards for a
+pass, and a small cache may have to fetch them more than once. Use the default
+shard partition when locality matters more than order.
+
 Checkpoints replay the deterministic prefix, so resume time grows with the
 position. Save one cursor state per worker and restore the same topology.
 They do not serialize arbitrary Python generator state, global randomness,

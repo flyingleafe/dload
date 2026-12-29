@@ -53,6 +53,7 @@ from .nodes import (
     Node,
     RandomNode,
     RepeatNode,
+    SampleSourceNode,
     ShuffleNode,
     SourceNode,  # noqa: F401 — early pickles look all node classes up here
     TransformNode,
@@ -397,6 +398,20 @@ class Pipeline:
         `full=True` asks for a true uniform permutation instead, which
         requires the dataset to fit in the local cache budget (checked at
         iteration start)."""
+        node = self._node
+        if isinstance(node, SampleSourceNode) and node.buffer_size is None:
+            if full:
+                raise ValueError("use order='global' for full sample permutations")
+            return Pipeline(
+                SampleSourceNode(
+                    node.population,
+                    node.dataset,
+                    node.prefetch,
+                    node.start_epoch,
+                    buffer_size,
+                    seed,
+                )
+            )
         return Pipeline(ShuffleNode(self._node, buffer_size, seed, full))
 
     def batch(

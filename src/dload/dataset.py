@@ -125,13 +125,34 @@ class Dataset(Generic[T]):
         order: str = "sequential",
         seed: int | None = None,
         fill_empty_lanes: bool = False,
+        partition: str = "shard",
+        filter_refs: Callable[[SampleRef], bool] | None = None,
+        start_epoch: int | None = None,
     ) -> Pipeline:
-        """Raw samples. For repeated side pools, fill_empty_lanes splits small
-        pools by sample, duplicating samples only if there are too few. Not
-        for exact-coverage evaluation. Global order always stripes exactly."""
-        from .nodes import SourceNode
+        """Raw samples. By default lanes own shards; fill_empty_lanes splits
+        small pools and duplicates samples only if there are too few.
+
+        `partition="sample"` stripes one logical sequence of positions. Put
+        `.shuffle(...).repeat()` directly on this source to shuffle references
+        before striping continuously across passes. `filter_refs` is evaluated
+        once on metadata, but removes positions *after* striping. `start_epoch`
+        fixes the first pass independently of the enclosing execution epoch.
+        """
+        from .nodes import SampleSourceNode, SourceNode
         from .pipeline import Pipeline
 
+        if partition == "sample":
+            if fill_empty_lanes or order != "sequential" or seed is not None:
+                raise ValueError(
+                    "sample partitioning uses .shuffle(...) and .repeat(), "
+                    "not order, seed or fill_empty_lanes"
+                )
+            selected = self if filter_refs is None else self.filter_refs(filter_refs)
+            return Pipeline(SampleSourceNode(self, selected, prefetch, start_epoch))
+        if partition != "shard":
+            raise ValueError("partition must be 'shard' or 'sample'")
+        if filter_refs is not None or start_epoch is not None:
+            raise ValueError("filter_refs and start_epoch require partition='sample'")
         return Pipeline(SourceNode(self, prefetch, order, seed, fill_empty_lanes))
 
     def stream(

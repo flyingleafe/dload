@@ -26,6 +26,7 @@ from .nodes import (
     Node,
     RandomNode,
     RepeatNode,
+    SampleSourceNode,
     ShuffleNode,
     SourceNode,
     TransformNode,
@@ -194,6 +195,10 @@ def _node_params(node: Node, strict: bool) -> dict[str, object]:
             params["selection"] = ds._selection_id
         if ds._projection is not None:
             params["projection"] = list(ds._projection)
+        if isinstance(node, SampleSourceNode):
+            params["population"] = node.population._selection_id
+            params["start_epoch"] = node.start_epoch
+            params["buffer_size"] = node.buffer_size
         if node.fill_empty_lanes:
             params["fill_empty_lanes"] = True
         if node.order != "sequential":

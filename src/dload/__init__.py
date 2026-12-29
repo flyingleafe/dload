@@ -57,7 +57,7 @@ from .pipeline import (
 from .pipeline import zip_streams as zip  # noqa: A004 — deliberate: dload.zip
 from .repo import Dataset, Repository, shard_key
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "Cardinality",

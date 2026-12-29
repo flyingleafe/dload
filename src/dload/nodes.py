@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 import random
 import threading
 from array import array
@@ -322,6 +323,138 @@ class SourceNode(Node):
             readers.trim(0)
 
 
+def _buffered[T](items: Iterator[T], size: int, rng: random.Random) -> Iterator[T]:
+    buf = list(itertools.islice(items, size))
+    for item in items:
+        i = rng.randrange(size)
+        buf[i], item = item, buf[i]
+        yield item
+    rng.shuffle(buf)
+    yield from buf
+
+
+class SampleSourceNode(SourceNode):
+    """One logical sequence, striped before any payload I/O.
+
+    Each pass is an independent standalone samples().shuffle() epoch. Its
+    preorder ids are 0 (buffer) and 1 (source), regardless of the surrounding
+    graph. Only offsets and shard ordinals enter the shuffle buffer.
+    """
+
+    def __init__(
+        self,
+        population: "Dataset",
+        selected: "Dataset",
+        prefetch: int,
+        start_epoch: int | None,
+        buffer_size: int | None = None,
+        seed: int | None = None,
+    ) -> None:
+        order = "sequential" if buffer_size is None else "shuffled"
+        super().__init__(selected, prefetch, order, seed)
+        self.population = population
+        self.start_epoch = start_epoch
+        self.buffer_size = buffer_size
+        self.keep = (
+            None if len(selected) == len(population) else frozenset(selected._positions)
+        )
+
+    def positions(self, epoch: int) -> Iterator[tuple[int, int]]:
+        groups = self.population._group_positions()
+        if self.buffer_size is None:
+            for shard, rows in groups:
+                for pos in rows:
+                    yield shard, pos
+            return
+        rng = derive_rng(self.rng_seed, epoch, 1)
+        # A view can visit a shard more than once. Like SourceNode._units,
+        # gather all its runs before permuting the shards.
+        runs: dict[int, list[Sequence[int]]] = {}
+        for shard, rows in groups:
+            runs.setdefault(shard, []).append(rows)
+        order = list(runs)
+        rng.shuffle(order)
+
+        def shuffled() -> Iterator[tuple[int, int]]:
+            for shard in order:
+                parts = runs[shard]
+                rows = (
+                    parts[0]
+                    if len(parts) == 1
+                    else tuple(itertools.chain.from_iterable(parts))
+                )
+                for pos in rng.sample(rows, len(rows)):
+                    yield shard, pos
+
+        if self.buffer_size <= 1:
+            yield from shuffled()
+        else:
+            yield from _buffered(
+                shuffled(), self.buffer_size, derive_rng(self.rng_seed, epoch, 0, 0)
+            )
+
+    def can_reach(self, lane: int, lanes: int) -> bool:
+        """Can this lane reach a kept position across repeated passes?"""
+        if not len(self.dataset):
+            return False
+        if self.buffer_size is not None or self.keep is None:
+            return True
+        n = len(self.population)
+        step = math.gcd(n, lanes)
+        return any(
+            self.population._positions[i] in self.keep
+            for i in range(lane % step, n, step)
+        )
+
+    def _stripe(
+        self, ctx: "_Ctx", times: int | None
+    ) -> Iterator[tuple["ShardInfo", int]]:
+        if not self.can_reach(ctx.lane, ctx.num_lanes):
+            return
+        base = self.population._base
+        epoch = ctx.epoch if self.start_epoch is None else self.start_epoch
+        n = len(self.population)
+        lane, lanes = ctx.lane, ctx.num_lanes
+        passes = itertools.count() if times is None else range(times)
+        for cycle in passes:
+            if lane < n:
+                refs = self.positions(epoch + cycle)
+                for shard, pos in itertools.islice(refs, lane, None, lanes):
+                    if self.keep is None or pos in self.keep:
+                        start = base._ends[shard - 1] if shard else 0
+                        yield base.shards[shard], pos - start
+            lane = (lane - n) % lanes
+
+    def iterate(self, ctx: "_Ctx") -> Iterator[Sample]:
+        yield from self.passes(ctx, 1)
+
+    def passes(self, ctx: "_Ctx", times: int | None) -> Iterator[Sample]:
+        readers = _OpenShards()
+        pending: dict[str, Future[PinnedShard]] = {}
+        try:
+            for batch in itertools.batched(self._stripe(ctx, times), self.prefetch):
+                for shard, _ in batch:
+                    digest = shard.digest
+                    if digest not in pending and readers.get(digest) is None:
+                        pending[digest] = ctx.submit(
+                            self.dataset.repo.open_shard, shard
+                        )
+                for shard, pos in batch:
+                    reader = readers.get(shard.digest)
+                    if reader is None:
+                        reader = readers.add(pending.pop(shard.digest).result())
+                    yield reader.read(pos, self.dataset._projection)
+                readers.trim(self.prefetch)
+        finally:
+            readers.trim(0)
+            for future in pending.values():
+                if not future.cancel():
+                    try:
+                        future.result().release()
+                    except Exception:
+                        pass
+
+
 class IterableSourceNode(Node):
     """Non-shard leaf: lifts any iterable (or iterable factory) into the DAG.
 
@@ -409,17 +542,7 @@ class ShuffleNode(Node):
             if self.full or self.buffer_size <= 1:
                 yield from upstream
                 return
-            rng = ctx.rng_for(self)
-            buf: list[Any] = []
-            for item in upstream:
-                if len(buf) < self.buffer_size:
-                    buf.append(item)
-                    continue
-                i = rng.randrange(len(buf))
-                buf[i], item = item, buf[i]
-                yield item
-        rng.shuffle(buf)
-        yield from buf
+            yield from _buffered(upstream, self.buffer_size, ctx.rng_for(self))
 
 
 class RepeatNode(Node):
@@ -431,6 +554,10 @@ class RepeatNode(Node):
         self.times = times
 
     def iterate(self, ctx: "_Ctx") -> Iterator[Any]:
+        child = self.children[0]
+        if isinstance(child, SampleSourceNode):
+            yield from child.passes(ctx, self.times)
+            return
         count = 0
         while self.times is None or count < self.times:
             with closing(self.children[0].iterate(ctx)) as cycle:  # type: ignore[type-var]

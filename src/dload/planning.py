@@ -31,6 +31,7 @@ from .nodes import (
     Node,
     RandomNode,
     RepeatNode,
+    SampleSourceNode,
     ShuffleNode,
     SourceNode,
     TransformNode,
@@ -191,6 +192,8 @@ def bind(root: Node) -> Graph:
             node.children = children
         ids[node] = node_id
         if isinstance(node, SourceNode):
+            if isinstance(node, SampleSourceNode):
+                shuffle = None  # Only an adjacent shuffle orders references.
             if shuffle is not None and not shuffle.full and node.order != "sequential":
                 shuffle = None  # The source has an order of its own.
             sources.append(Source(node, shuffle))
@@ -235,6 +238,11 @@ def _resident(
     if source.order == "global":
         return everything, "full local materialization (global shuffle)"
     window = source.node.prefetch
+    if isinstance(source.node, SampleSourceNode):
+        slots = 2 * window * len(execution.rank_lanes)
+        return min(everything, slots * max(sizes.values(), default=0)), (
+            f"sample stripes, up to {slots} open or pending shards"
+        )
     how = f"window of {window} shards"
     if source.node.revisits(units):
         window *= 2
@@ -327,8 +335,13 @@ class _SourceCounts:
         self.total = sum(self._samples)
         self._ascending = sorted(self._samples)
 
+    stripes: list[int] | None = None
+
     def lane(self, lane: int, repeated: bool) -> Cardinality:
         n = self._num_lanes
+        if self.stripes is not None:
+            count = self.stripes[lane]
+            return Cardinality(count, count)
         if self._order == "global":
             samples = len(range(lane, self.total, n))
         elif self._order == "shuffled" and repeated and n > 1:
@@ -362,6 +375,23 @@ def _count(
         return Cardinality(math.inf, math.inf)
 
     if isinstance(node, RepeatNode):
+        child = node.children[0]
+        if isinstance(child, SampleSourceNode):
+            size = len(child.population)
+            if node.times is not None and node.times <= 0:
+                return Cardinality(0, 0)
+            if node.times == 1:
+                return sources[child].lane(lane, False)
+            if not child.can_reach(lane, num_lanes):
+                return Cardinality(0, 0)
+            if child.keep is not None and node.times is not None:
+                return Cardinality(0, node.times * len(child.dataset))
+            n = (
+                math.inf
+                if node.times is None
+                else len(range(lane, size * node.times, num_lanes))
+            )
+            return Cardinality(n, n)
         repeated = repeated or node.times != 1
     counts = [_count(c, lane, num_lanes, sources, repeated) for c in node.children]
     if isinstance(node, ShuffleNode):
@@ -396,6 +426,21 @@ class LaneCounts:
             )
             for source, u in zip(graph.sources, units, strict=True)
         }
+        for node, counts in self.sources.items():
+            if isinstance(node, SampleSourceNode):
+                n = execution.num_lanes
+                if node.keep is None:
+                    counts.stripes = [len(range(i, counts.total, n)) for i in range(n)]
+                else:
+                    epoch = (
+                        execution.epoch
+                        if node.start_epoch is None
+                        else node.start_epoch
+                    )
+                    counts.stripes = [0] * n
+                    for j, (_, pos) in enumerate(node.positions(epoch)):
+                        if pos in node.keep:
+                            counts.stripes[j % n] += 1
         self.lanes = [
             _count(graph.root, lane, execution.num_lanes, self.sources)
             for lane in range(execution.num_lanes)
@@ -452,7 +497,8 @@ def make_plan(graph: Graph, execution: "Execution") -> ExecutionPlan:
         ds = source.node.dataset
         cache = ds.repo.cache
         ordered = counts.sources[source.node]
-        if source.order == "global":
+        striped = isinstance(source.node, SampleSourceNode)
+        if striped or source.order == "global":
             units = ordered.units
         else:
             units = [
@@ -469,7 +515,7 @@ def make_plan(graph: Graph, execution: "Execution") -> ExecutionPlan:
             SourcePlan(
                 dataset=ds.name,
                 version=ds.version,
-                order=source.order,
+                order=f"sample/{source.order}" if striped else source.order,
                 samples=int(
                     sum(ordered.lane(x, False).min for x in execution.rank_lanes)
                 ),
@@ -525,6 +571,12 @@ def _risks(
     for source in graph.sources:
         name = source.node.dataset.name
         units = counts.sources[source.node].units
+        if isinstance(source.node, SampleSourceNode):
+            if n > 1:
+                risks.append(
+                    f"{name}: sample stripes may read the same shards in several lanes"
+                )
+            continue
         is_global = source.order == "global"
         pieces = counts.sources[source.node].total if is_global else len(units)
         if (

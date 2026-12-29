@@ -278,6 +278,55 @@ def test_small_pool_rotates_extra_draws(tmp_path, shuffled, size, workers):
     assert Counter(flat(epochs)) == target
 
 
+@pytest.mark.parametrize("workers", [1, 3, 5, 12])
+@pytest.mark.parametrize("buffer", [1, 4, 512])
+def test_sample_stripes_replay_standalone_epochs(tmp_path, workers, buffer):
+    ds, _ = dataset(tmp_path, num_shards=3, per_shard=3)
+    serial = ds.samples().shuffle(buffer, seed=123)
+    expected = [k for e in range(7, 12) for k, _ in serial.iter_epoch(e)]
+    source = ds.samples(partition="sample").shuffle(buffer, seed=123)
+    pipe = source.repeat(5).map(key)
+    lanes = lanes_of(pipe, num_workers=workers, epoch=7)
+    assert lanes == [expected[i::workers] for i in range(workers)]
+    for w, lane in enumerate(lanes):
+        plan = pipe.plan(Execution(worker=w, num_workers=workers, epoch=7))
+        assert plan.cardinality.min == plan.cardinality.max == len(lane)
+    assert lanes_of(source.repeat().take(3).map(key), num_workers=workers, epoch=7) == [
+        lane[:3] for lane in lanes
+    ]
+
+
+def test_stripe_filter_skips_payloads_but_keeps_global_positions(tmp_path):
+    ds, expected = dataset(tmp_path, num_shards=8, per_shard=1)
+    cold = build_repo(tmp_path, remote=local_remote(ds.repo), cache_name="cold")
+    view = cold.dataset("ds")[[7, 0, 6, 1, 4, 3, 2]]
+    source = view.samples(
+        partition="sample", filter_refs=lambda r: r.position >= 2, start_epoch=0
+    )
+    pipe = source.shuffle(3, seed=47).repeat(4).map(key)
+    serial = ds[[7, 0, 6, 1, 4, 3, 2]].samples().shuffle(3, seed=47)
+    draws = [k for e in range(4) for k, _ in serial.iter_epoch(e)]
+    restored = pickle.loads(pickle.dumps(pipe))
+    assert lanes_of(restored, num_workers=3, epoch=10) == [
+        [k for k in draws[w::3] if k not in expected[:2]] for w in range(3)
+    ]
+    assert [cold.cache.contains(s.digest) for s in ds.shards] == [
+        i in (2, 3, 4, 6, 7) for i in range(8)
+    ]
+    other = source.shuffle(2, seed=47).repeat(4).map(key)
+    assert pipe.fingerprint() != other.fingerprint()
+
+
+def test_sequential_stripes_do_not_spin_on_empty_lanes(tmp_path):
+    ds, keys = dataset(tmp_path, num_shards=1, per_shard=4)
+    source = ds.samples(partition="sample", filter_refs=lambda r: r.position == 1)
+    assert lanes_of(source.repeat().take(3).map(key), num_workers=2) == [
+        [],
+        [keys[1]] * 3,
+    ]
+    assert not list(ds[:0].samples(partition="sample").shuffle(seed=7).repeat())
+
+
 def test_endless_repeat_of_nothing_ends(tmp_path):
     ds, _ = dataset(tmp_path, num_shards=2)
     assert list(from_iterable([]).repeat()) == []
